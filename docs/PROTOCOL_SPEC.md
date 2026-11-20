@@ -149,6 +149,8 @@ Protocol fees never pass through ClaimPool.
 
 `emergencyWithdraw(token)` returns the caller's full balance for a given token. No fees. No token whitelist check — works even if the token was delisted after deposit. Requires SBT.
 
+For ETH the refund is a call to the caller's own address. Off-chain code that reads receipts must account for that; see §9.
+
 ### Access Control
 
 | Function | Caller |
@@ -408,3 +410,56 @@ The contracts are not upgradeable. There are no proxies and no `delegatecall`. T
 4. Old ClaimPool operator processes remaining redemptions.
 
 This is intentional. Immutable contracts are auditable contracts.
+
+---
+
+## 9. Off-Chain Integration: Reading Receipts
+
+The contracts do not need an off-chain component, but most deployments have one: a backend that records a generation after `OTUGenerated`, registers an identity after `SBTMinted`, or confirms a payout after `Redeemed`. This section is required practice for any such reader. It applies equally to indexers, analytics, and monitoring.
+
+### An event counts only when the expected contract emitted it
+
+An event's topic is a public hash of its signature. Any contract can emit a log with the same topic and any field values it likes. The only thing that ties a log to this protocol is its emitter, the `address` field of the log entry, which the chain sets and no contract can forge.
+
+A reader must therefore check, for every log it acts on, that `log.address` is the protocol contract that defines that event. Checking the transaction's sender and target is not a substitute: they say who sent the transaction and where it started, not who wrote each log inside it.
+
+### Why this is no longer optional: EIP-7702
+
+Before EIP-7702, a transaction sent by an externally owned account to a protocol contract could only run code the protocol called. A backend that checked "from the member, to DepositPool, succeeded" could reasonably assume every log in the receipt came from the protocol.
+
+EIP-7702 lets an externally owned account delegate to contract code. On any chain that has activated it, an ordinary wallet address can run code whenever it receives a call. "The sender is a wallet" no longer means "no code runs at that address".
+
+The protocol hands control to a user-chosen address in these places:
+
+| Where | Call | Whose code can run |
+| --- | --- | --- |
+| `DepositPool.emergencyWithdraw` (ETH) | refund to `msg.sender` | the caller's own wallet |
+| `ClaimPool.processRedemption` and `batchProcessRedemptions` (ETH) | payout to `recipient` | each recipient |
+| `ClaimPool.useGasFund` | call to an approved target | the target |
+
+During any of these calls the receiving address can emit logs, and those logs land in the same receipt as the protocol's own. A wallet with delegated code can call `emergencyWithdraw` and, inside the refund, emit a log shaped exactly like `OTUGenerated` for an amount it never funded. The transaction is from that wallet, to DepositPool, and successful.
+
+The contracts are unaffected. They follow checks-effects-interactions, balances are settled before the call, and no log changes contract state. No funds can be taken from DepositPool or ClaimPool this way. The exposure is entirely in a reader that trusts the log: a backend that records a generation from it has created a claim on ClaimPool that no deposit backs, and its operator will pay it.
+
+### Required checks
+
+For every receipt an off-chain component acts on:
+
+1. The transaction succeeded.
+2. `to` is the protocol contract the action belongs to.
+3. `from` is the authenticated party, where the action is tied to one.
+4. Each log is considered only if `log.address` is the contract that defines the event. Filter before decoding. Do not take the first log whose topic matches.
+5. The event's own fields name the authenticated party (for example `OTUGenerated.user` is the caller).
+6. The transaction hash has not been used for this purpose before.
+
+| Event | The only valid emitter |
+| --- | --- |
+| `Deposited`, `DepositedETH`, `OTUGenerated`, `EmergencyWithdrawal` | DepositPool |
+| `SBTMinted`, `NonceIncremented` | SoulBoundToken |
+| `FundsReceived`, `Redeemed`, `BatchRedeemed`, `GasFundUsed` | ClaimPool |
+
+Never treat an address as codeless because it is, or was, an externally owned account. Delegation can be set and cleared between transactions.
+
+### Recipients with code
+
+For the same reason, an ETH payout can run recipient code. A recipient that reverts or consumes its gas makes that payout fail, and in a batch the whole batch reverts. An operator that admits redemptions off-chain should simulate each ETH payout from the operator address, with the real amount and the gas the batch will give it, before queueing it. Payouts of the supported ERC-20 tokens do not call the recipient.
