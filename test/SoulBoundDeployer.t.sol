@@ -104,4 +104,79 @@ contract SoulBoundDeployerTest is Harness {
             SoulBoundDeployer.AlreadyDeployed.selector
         );
     }
+
+    function testTheFactoryReportsTheSystemItDeployed() public {
+        SoulBoundDeployer factory = new SoulBoundDeployer();
+        (bool validBefore, string[] memory issuesBefore) = factory.validateDeployment();
+        require(!validBefore && issuesBefore.length == 3, "an unused factory reports a system");
+
+        (address s, address d, address c) = factory.deploySystem(TREASURY, GAS_MANAGER, OPERATOR, EULA, 25, new address[](0));
+        (address sbt, address deposit, address claim, address treasury, address manager, uint256 at,, uint256 chain, bool linked) =
+            factory.getDeploymentInfo();
+        require(sbt == s && deposit == d && claim == c, "the factory names other contracts");
+        require(treasury == TREASURY && manager == GAS_MANAGER, "the factory names another treasury or gas manager");
+        require(at == block.timestamp && chain == block.chainid && linked, "the factory's record of the deployment is wrong");
+        (bool valid, string[] memory issues) = factory.validateDeployment();
+        require(valid && issues.length == 0, "the factory finds fault with a sound deployment");
+    }
+
+    /// The deploy script, run as a deployer runs it: every choice comes from
+    /// the environment and the system that results carries exactly those.
+    function testTheDeployScriptBuildsWhatTheEnvironmentAsksFor() public {
+        Actor multisig = new Actor();
+        TestToken usdc = new TestToken();
+        vm.setEnv("CONTROLLER", _hex(address(multisig)));
+        vm.setEnv("PROTOCOL_TREASURY", _hex(TREASURY));
+        vm.setEnv("GAS_MANAGER", _hex(GAS_MANAGER));
+        vm.setEnv("OPERATOR", _hex(OPERATOR));
+        vm.setEnv("EULA_HASH", _hex(EULA));
+        vm.setEnv("GAS_FEE_BPS", "40");
+        vm.setEnv("TOKENS", _hex(address(usdc)));
+
+        (address s, address d, address c) = new Deploy().run();
+        SoulBoundToken sbt = SoulBoundToken(s);
+        DepositPool deposit = DepositPool(payable(d));
+        ClaimPool claim = ClaimPool(payable(c));
+        require(sbt.controller() == address(multisig) && deposit.controller() == address(multisig), "control is not with CONTROLLER");
+        require(claim.controller() == address(multisig), "the claim pool is not with CONTROLLER");
+        require(claim.operator() == OPERATOR && claim.gasManager() == GAS_MANAGER, "the roles are not the ones in the environment");
+        require(deposit.protocolTreasury() == TREASURY && deposit.GAS_FEE_BPS() == 40, "the treasury or the gas fee is not as asked");
+        require(sbt.currentEulaHash() == EULA && deposit.supportedTokens(address(usdc)), "the terms or the token list is not as asked");
+        require(claim.depositPool() == d && deposit.claimPool() == c && sbt.depositPoolContract() == d, "the contracts are not linked to each other");
+    }
+
+    /// A chain refuses a contract over 24,576 bytes and creation code over
+    /// 49,152. The test environment enforces neither, so they are checked
+    /// here: the factory carries the creation code of the other three and
+    /// has the least room.
+    function testEverythingDeployedFitsTheSizeLimits() public {
+        uint256 runtimeLimit = 24_576;
+        uint256 creationLimit = 49_152;
+        OneShotDeploy shot = new OneShotDeploy(address(this), TREASURY, GAS_MANAGER, OPERATOR, EULA, 25, new address[](0));
+        require(address(shot.factory()).code.length <= runtimeLimit, "the factory is too large to deploy");
+        require(shot.sbt().code.length <= runtimeLimit, "the identity token is too large to deploy");
+        require(shot.depositPool().code.length <= runtimeLimit, "the deposit pool is too large to deploy");
+        require(shot.claimPool().code.length <= runtimeLimit, "the claim pool is too large to deploy");
+        require(type(SoulBoundDeployer).creationCode.length <= creationLimit, "the factory's creation code is too large");
+        require(type(OneShotDeploy).creationCode.length <= creationLimit, "the one-transaction deployment is too large to send");
+    }
+
+    function _hex(address a) private pure returns (string memory) {
+        return _hex(abi.encodePacked(a));
+    }
+
+    function _hex(bytes32 b) private pure returns (string memory) {
+        return _hex(abi.encodePacked(b));
+    }
+
+    function _hex(bytes memory data) private pure returns (string memory) {
+        bytes memory digits = "0123456789abcdef";
+        bytes memory out = new bytes(2 + data.length * 2);
+        (out[0], out[1]) = ("0", "x");
+        for (uint256 i = 0; i < data.length; i++) {
+            out[2 + i * 2] = digits[uint8(data[i]) >> 4];
+            out[3 + i * 2] = digits[uint8(data[i]) & 0x0f];
+        }
+        return string(out);
+    }
 }

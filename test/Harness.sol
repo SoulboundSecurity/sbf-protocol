@@ -19,6 +19,7 @@ interface Vm {
     function deal(address who, uint256 balance) external;
     function recordLogs() external;
     function getRecordedLogs() external returns (Log[] memory);
+    function setEnv(string calldata name, string calldata value) external;
 }
 
 /// @notice A plain exact-transfer ERC-20, as the pools expect.
@@ -49,6 +50,44 @@ contract TestToken {
     }
 }
 
+/// @notice A token whose issuer can block an address, as the large
+///         stablecoins can. A transfer to a blocked address reverts, or
+///         returns false when the token is set to fail quietly.
+contract BlockingToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => bool) public blocked;
+    bool public quiet;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function setBlocked(address who, bool on) external {
+        blocked[who] = on;
+    }
+
+    function failQuietly(bool on) external {
+        quiet = on;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        if (blocked[to]) {
+            if (quiet) return false;
+            revert("blocked");
+        }
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
+/// @notice An address that refuses ETH.
+contract Refuser {
+    receive() external payable {
+        revert("refused");
+    }
+}
+
 /// @notice Any other party: an address that holds no role unless a test gives it one.
 contract Actor {
     function run(address to, bytes calldata data) external payable returns (bool ok, bytes4 why) {
@@ -66,7 +105,8 @@ abstract contract Harness {
     address internal constant ETH = address(0);
     bytes32 internal constant EULA = keccak256("terms");
     string internal constant CHARITABLE_PURPOSE =
-        "I attest this withdrawal is for charitable, donation, or personal gift purposes";
+        "I attest this transfer is for charitable, donation, or personal gift purposes";
+    string internal constant COMMERCIAL_PURPOSE = "I attest this transfer is for commercial or business purposes";
 
     /// The call, made by this contract, must revert with exactly this error.
     function refused(address to, bytes memory data, bytes4 why) internal {
@@ -95,20 +135,42 @@ abstract contract Harness {
         internal
         returns (bytes memory)
     {
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(key, attestationDigest(sbt, deposit, member, token, amount, DepositPool.FeeTier.CHARITABLE));
+        return abi.encodePacked(r, s, v);
+    }
+
+    /// What a member signs for one code: the EIP-712 digest, at the member's current nonce.
+    function attestationDigest(
+        SoulBoundToken sbt,
+        DepositPool deposit,
+        address member,
+        address token,
+        uint256 amount,
+        DepositPool.FeeTier tier
+    ) internal view returns (bytes32) {
         (, uint256 nonce) = sbt.getAccountData(member);
+        string memory purpose = tier == DepositPool.FeeTier.CHARITABLE ? CHARITABLE_PURPOSE : COMMERCIAL_PURPOSE;
         bytes32 structHash = keccak256(
             abi.encode(
-                deposit.getAttestationTypehash(),
-                member,
-                token,
-                amount,
-                uint8(DepositPool.FeeTier.CHARITABLE),
-                nonce,
-                keccak256(bytes(CHARITABLE_PURPOSE))
+                deposit.getAttestationTypehash(), member, token, amount, uint8(tier), nonce, keccak256(bytes(purpose))
             )
         );
-        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", deposit.getDomainSeparator(), structHash));
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
-        return abi.encodePacked(r, s, v);
+        return keccak256(abi.encodePacked("\x19\x01", deposit.getDomainSeparator(), structHash));
+    }
+
+    /// The first log in `logs` that `emitter` wrote under `topic`; fails if there is none.
+    function logFrom(Vm.Log[] memory logs, address emitter, bytes32 topic) internal pure returns (Vm.Log memory) {
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == emitter && logs[i].topics[0] == topic) return logs[i];
+        }
+        revert("the event was not emitted by the expected contract");
+    }
+
+    /// How many logs in `logs` `emitter` wrote under `topic`.
+    function countFrom(Vm.Log[] memory logs, address emitter, bytes32 topic) internal pure returns (uint256 n) {
+        for (uint256 i = 0; i < logs.length; i++) {
+            if (logs[i].emitter == emitter && logs[i].topics[0] == topic) n++;
+        }
     }
 }

@@ -28,3 +28,10 @@ arbitrum_sepolia = { key = "${ARBISCAN_API_KEY}", url = "https://api-sepolia.arb
 arbitrum = "${ARBITRUM_RPC_URL}"
 arbitrum_sepolia = "${ARBITRUM_SEPOLIA_RPC_URL}"
 localhost = "http://127.0.0.1:8545"
+# Every invariant run is a random sequence of actions by the parties in
+# test/Invariants.t.sol. A revert in one of those actions fails the run, so
+# an action that silently stops working cannot hide.
+[invariant]
+runs = 64
+depth = 128
+fail_on_revert = true

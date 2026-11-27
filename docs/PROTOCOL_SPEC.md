@@ -319,8 +319,8 @@ OTUAttestation(
 
 | Tier | Purpose String |
 |------|---------------|
-| CHARITABLE | `"I attest this withdrawal is for charitable, donation, or personal gift purposes"` |
-| COMMERCIAL | `"I attest this withdrawal is for commercial or business purposes"` |
+| CHARITABLE | `"I attest this transfer is for charitable, donation, or personal gift purposes"` |
+| COMMERCIAL | `"I attest this transfer is for commercial or business purposes"` |
 
 The purpose string is hashed (`keccak256`) in the struct. The wallet displays the full typed data to the user before signing.
 
@@ -770,9 +770,11 @@ design.
 
 **Assurance**
 
-- `test/` holds the tests published with this repository: 41, covering
-  every access gate, redemption and double-spend, the gas fund, fees,
-  withdrawal and the deployed end state. The reference platform's wider
+- `test/` holds the tests published with this repository: 76, covering
+  every access gate with each role in different hands, redemption and
+  double-spend, failure and ordering, the gas fund, fees, signatures,
+  withdrawal, the events, the deployed end state, and invariants over
+  random sequences of actions. They run on every push. The reference platform's wider
   internal suite is not published (TESTING.md).
 - The compiler is pinned to 0.8.19 in the sources and in `foundry.toml`.
 

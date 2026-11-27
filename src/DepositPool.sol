@@ -53,9 +53,9 @@ contract DepositPool {
 
     // Purpose strings — show in MetaMask signing prompt via EIP-712 typed data
     string private constant CHARITABLE_PURPOSE =
-        "I attest this withdrawal is for charitable, donation, or personal gift purposes";
+        "I attest this transfer is for charitable, donation, or personal gift purposes";
     string private constant COMMERCIAL_PURPOSE =
-        "I attest this withdrawal is for commercial or business purposes";
+        "I attest this transfer is for commercial or business purposes";
     bytes32 private constant CHARITABLE_PURPOSE_HASH = keccak256(bytes(CHARITABLE_PURPOSE));
     bytes32 private constant COMMERCIAL_PURPOSE_HASH = keccak256(bytes(COMMERCIAL_PURPOSE));
 

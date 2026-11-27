@@ -1,0 +1,44 @@
+# Builds the contracts, checks each fits the contract size limit, and runs
+# every published test, on each push and pull request.
+#
+# The workflow reads the repository and nothing else: no secrets, no
+# deployment, no write access. Each action is pinned to a release commit and
+# the Foundry version is pinned to the one the tests are developed against.
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  forge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: v1.3.5
+
+      - name: Versions
+        run: forge --version
+
+      # The deployed contracts only: the script contract carries the whole
+      # system's creation code, never lives on chain and is over the limit
+      # by design. The one-transaction deployment it sends is held to the
+      # limits by a test, because forge test does not enforce them itself.
+      - name: Build and check contract sizes
+        run: forge build --sizes --skip test --skip script
+
+      - name: Test
+        run: forge test

@@ -73,4 +73,62 @@ contract SoulBoundTokenTest is Harness {
         (bool ok,) = alice.run(address(sbt), abi.encodeCall(SoulBoundToken.setEulaHash, (EULA)));
         require(ok, "the new controller could not administer");
     }
+
+    /// New terms gate whoever joins next. A member who joined under earlier
+    /// terms stays a member and keeps the hash they accepted.
+    function testNewTermsGateNewMembersAndLeaveExistingOnesAsTheyWere() public {
+        bytes32 later = keccak256("later terms");
+        sbt.setEulaHash(EULA);
+        _mint(alice, bytes32(0), EULA);
+        sbt.setEulaHash(later);
+        (bool ok, bytes4 why) = _mint(bob, bytes32(0), EULA);
+        require(!ok && why == SoulBoundToken.EulaMismatch.selector, "joined under terms that were replaced");
+        (ok,) = _mint(bob, bytes32(0), later);
+        require(ok, "could not join under the current terms");
+        (,,,, bytes32 aliceAccepted, bool aliceExists) = sbt.getSBTData(address(alice));
+        (,,,, bytes32 bobAccepted,) = sbt.getSBTData(address(bob));
+        require(aliceExists && aliceAccepted == EULA && bobAccepted == later, "a member's accepted terms are not the ones they joined under");
+    }
+
+    function testJoiningRecordsTheIdentifierTheCommitmentAndTheTerms() public {
+        bytes32 commitment = bytes32(uint256(7));
+        sbt.setEulaHash(EULA);
+        vm.recordLogs();
+        _mint(alice, commitment, EULA);
+        Vm.Log memory log =
+            logFrom(vm.getRecordedLogs(), address(sbt), keccak256("SBTMinted(address,bytes32,bytes32,bytes32,uint256)"));
+        bytes32 id = sbt.generateSoulboundId(address(alice));
+        require(log.topics[1] == bytes32(uint256(uint160(address(alice)))) && log.topics[2] == id, "the event names another member or identifier");
+        (bytes32 loggedCommitment, bytes32 loggedTerms, uint256 at) = abi.decode(log.data, (bytes32, bytes32, uint256));
+        require(loggedCommitment == commitment && loggedTerms == EULA && at == block.timestamp, "the event states something else");
+
+        (bytes32 storedId, bytes32 storedCommitment, uint256 nonce, uint256 mintedAt, bytes32 terms, bool exists) =
+            sbt.getSBTData(address(alice));
+        require(storedId == id && storedCommitment == commitment && terms == EULA, "the stored record differs from the event");
+        require(nonce == 0 && mintedAt == block.timestamp && exists, "the stored record is wrong");
+    }
+
+    function testAnAddressThatHasNotJoinedHasNoAccount() public {
+        sbt.setEulaHash(EULA);
+        sbt.setDepositPool(address(bob));
+        require(!sbt.hasSBT(address(alice)), "a non-member is reported as a member");
+        refused(address(sbt), abi.encodeCall(SoulBoundToken.getAccountData, (address(alice))), SoulBoundToken.SBTNotFound.selector);
+        refusedFor(bob, address(sbt), abi.encodeCall(SoulBoundToken.incrementNonce, (address(alice))), SoulBoundToken.SBTNotFound.selector);
+        (,,,,, bool exists) = sbt.getSBTData(address(alice));
+        require(!exists && sbt.totalSBTs() == 0, "a record exists for a non-member");
+    }
+
+    function testNothingIsEverSetToNobodyOrToNoTerms() public {
+        bytes4 no = SoulBoundToken.InvalidAddress.selector;
+        try new SoulBoundToken(address(0)) {
+            revert("a token was created with no controller");
+        } catch (bytes memory why) {
+            require(bytes4(why) == no, "refused for another reason");
+        }
+        refused(address(sbt), abi.encodeCall(SoulBoundToken.transferController, (address(0))), no);
+        refused(address(sbt), abi.encodeCall(SoulBoundToken.setDepositPool, (address(0))), no);
+        refused(address(sbt), abi.encodeCall(SoulBoundToken.generateSoulboundId, (address(0))), no);
+        refused(address(sbt), abi.encodeCall(SoulBoundToken.setEulaHash, (bytes32(0))), SoulBoundToken.EulaMismatch.selector);
+        require(sbt.currentEulaHash() == bytes32(0) && sbt.controller() == address(this), "a refused call changed something");
+    }
 }
