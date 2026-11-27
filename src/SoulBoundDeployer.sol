@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0
-pragma solidity ^0.8.19;
+pragma solidity 0.8.19;
 
 import "./SoulBoundToken.sol";
 import "./DepositPool.sol";
@@ -41,7 +41,7 @@ contract SoulBoundDeployer {
 
     // Errors
     error InvalidAddress();
-    error DeploymentFailed();
+    error InvalidEulaHash();
     error LinkingFailed();
     error HandoffFailed();
     error AlreadyDeployed();
@@ -89,20 +89,17 @@ contract SoulBoundDeployer {
         if (sbtContract != address(0)) revert AlreadyDeployed();
         if (_protocolTreasury == address(0) || _gasManager == address(0)) revert InvalidAddress();
         if (_operator == address(0)) revert InvalidAddress();
-        if (_eulaHash == bytes32(0)) revert InvalidAddress();
+        if (_eulaHash == bytes32(0)) revert InvalidEulaHash();
 
         protocolTreasury = _protocolTreasury;
         gasManager = _gasManager;
         deployedAt = block.timestamp;
 
         SoulBoundToken sbt = new SoulBoundToken(address(this));
-        if (address(sbt) == address(0)) revert DeploymentFailed();
 
         DepositPool deposit = new DepositPool(address(sbt), address(this), _gasFeeBps);
-        if (address(deposit) == address(0)) revert DeploymentFailed();
 
         ClaimPool claim = new ClaimPool();
-        if (address(claim) == address(0)) revert DeploymentFailed();
 
         sbtContract = address(sbt);
         depositPool = address(deposit);
@@ -112,12 +109,19 @@ contract SoulBoundDeployer {
             revert LinkingFailed();
         }
 
+        // List each token once and remember which were listed, so the event reports what happened
+        address[] memory listed = new address[](_tokens.length);
+        uint256 listedCount;
         for (uint256 i = 0; i < _tokens.length;) {
-            if (_tokens[i] != address(0)) {
-                deposit.addToken(_tokens[i]);
+            address token = _tokens[i];
+            if (token != address(0) && !deposit.supportedTokens(token)) {
+                deposit.addToken(token);
+                listed[listedCount] = token;
+                unchecked { ++listedCount; }
             }
             unchecked { ++i; }
         }
+        assembly { mstore(listed, listedCount) }
 
         if (!_handoffRoles(sbt, deposit, claim, msg.sender, _operator)) {
             revert HandoffFailed();
@@ -131,7 +135,7 @@ contract SoulBoundDeployer {
             _gasManager,
             block.timestamp
         );
-        emit TokensConfigured(_tokens);
+        emit TokensConfigured(listed);
 
         return (sbtContract, depositPool, claimPool);
     }

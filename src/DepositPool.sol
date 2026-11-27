@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0
-pragma solidity ^0.8.19;
+pragma solidity 0.8.19;
 
 import "./interfaces/ISoulBoundToken.sol";
 
@@ -123,6 +123,7 @@ contract DepositPool {
     error CommercialDisabled();
     error InvalidAttestation();
     error FeeTooHigh();
+    error TotalExceedsMax();
 
     // ─── Modifiers ─────────────────────────────────────────────────────
 
@@ -261,12 +262,18 @@ contract DepositPool {
      * @param token Token address (address(0) for ETH)
      * @param amount OTU face value — fees are charged ON TOP
      * @param tier CHARITABLE or COMMERCIAL (when enabled); the tier's protocol fee and the deployment's gas fee are charged on top
+     * @param maxTotal The most the caller agrees to be debited: face value
+     *        plus fees. The attestation commits to the tier, not the rate,
+     *        so this is how a member bounds a fee change between the quote
+     *        and inclusion. Pass the totalRequired that calculateFees
+     *        returned when quoting
      * @param attestationSig EIP-712 signature from user attesting to purpose
      */
     function generateOTU(
         address token,
         uint256 amount,
         FeeTier tier,
+        uint256 maxTotal,
         bytes calldata attestationSig
     ) external onlySBTHolder configured tokenSupported(token) {
         if (amount == 0) revert InvalidAmount();
@@ -284,6 +291,7 @@ contract DepositPool {
         uint256 gasFee = (amount * GAS_FEE_BPS) / BPS_DENOMINATOR;
         uint256 totalRequired = amount + protocolFee + gasFee;
 
+        if (totalRequired > maxTotal) revert TotalExceedsMax();
         if (_balances[msg.sender][token] < totalRequired) revert InsufficientBalance();
 
         // CEI: update state before external calls
@@ -425,6 +433,8 @@ contract DepositPool {
      * @notice Set protocol treasury (can be updated — not one-time)
      */
     function setProtocolTreasury(address _treasury) external onlyController validAddress(_treasury) {
+        // A pool is not a treasury: a fee sent to either pool is credited to nobody and cannot be recovered
+        if (_treasury == address(this) || _treasury == claimPool) revert InvalidAddress();
         protocolTreasury = _treasury;
         emit ProtocolTreasurySet(_treasury);
     }
@@ -530,9 +540,11 @@ contract DepositPool {
         if (!supportedTokens[token]) return false;
         if (tier == FeeTier.COMMERCIAL && !commercialEnabled) return false;
 
+        // Each fee rounds down on its own, exactly as generateOTU charges them
         uint256 protocolBps = tier == FeeTier.CHARITABLE ? charitableFeeBps : commercialFeeBps;
-        uint256 totalRequired = amount + (amount * (protocolBps + GAS_FEE_BPS)) / BPS_DENOMINATOR;
-        return _balances[user][token] >= totalRequired;
+        uint256 protocolFee = (amount * protocolBps) / BPS_DENOMINATOR;
+        uint256 gasFee = (amount * GAS_FEE_BPS) / BPS_DENOMINATOR;
+        return _balances[user][token] >= amount + protocolFee + gasFee;
     }
 
     /**

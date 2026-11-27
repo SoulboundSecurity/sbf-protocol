@@ -92,7 +92,7 @@ The specification has the diagrams for [where the money sits](docs/PROTOCOL_SPEC
 
 ### SoulBoundToken
 
-One Soulbound ID per address. Non-transferable, non-burnable. Holds the member's `encryptedAccountId`, `zkpCommitment` (Privado ID) and EULA acceptance hash. The nonce increments on each OTU generation and provides replay protection for EIP-712 attestations.
+One Soulbound ID per address. Non-transferable, non-burnable. Holds the member's `soulboundId` (a public identifier derived on chain from the address, a deployment salt and the chain id), `zkpCommitment` (Privado ID) and EULA acceptance hash. The nonce increments on each OTU generation and provides replay protection for EIP-712 attestations.
 
 ZK commitments can be set post-mint: mint first, verify later. See [§2 SoulBoundToken](docs/PROTOCOL_SPEC.md#2-soulboundtoken).
 
@@ -106,7 +106,7 @@ See [§3 DepositPool](docs/PROTOCOL_SPEC.md#3-depositpool) and [§4 EIP-712 Fee 
 
 Holds redemption funds and the gas reserve. Redemptions are processed by a privileged Operator role, the bridge between off-chain OTU validation and on-chain fund release. Supports single and [batch redemptions](docs/PROTOCOL_SPEC.md#batch-redemption). The gas fund is a separate balance that pays for the deployment's on-chain operation. The gas manager can send it only to controller-approved recipients and can top it up with ETH, so a deployment that takes little or no fee can still fund its own gas.
 
-See [§5 ClaimPool](docs/PROTOCOL_SPEC.md#5-claimpool) and [§7 Operator Trust Model](docs/PROTOCOL_SPEC.md#7-operator-trust-model).
+See [§5 ClaimPool](docs/PROTOCOL_SPEC.md#5-claimpool) and [§7 Role and Trust Model](docs/PROTOCOL_SPEC.md#7-role-and-trust-model).
 
 ## Fee Model and Purpose Attestation
 
@@ -130,6 +130,12 @@ rebases, or can turn either on later would leave the pools holding less
 than they owe, and the last members out would be short. `addToken` does
 not check for this. The controller's whitelist is the control: integrator
 beware.
+
+**Read the assumptions first.** [§10 Assumptions and Known Limits](docs/PROTOCOL_SPEC.md#10-assumptions-and-known-limits)
+lists, in one place, what this protocol relies on and what it does not do:
+the trusted keys, what is public, what the pools do not check, and what
+administration can break. A review that finds one of them has found the
+design.
 
 **Amounts are public.** This is not a mixer. A code's face value is visible
 on chain when it is generated and when it is redeemed. Reducing how easily
@@ -181,10 +187,34 @@ forge test --gas-report
 
 Target chain: **Arbitrum One** (mainnet) / **Arbitrum Sepolia** (testnet).
 
+Deploy with the script. It deploys the whole system in one transaction and
+hands the controller roles straight to the address you name, so the
+account that sends the transaction never holds one:
+
 ```bash
-# Deploy full system atomically
-forge script scripts/Deploy.s.sol --rpc-url $RPC_URL --broadcast
+export CONTROLLER=0x...          # who administers the system: a multisig
+export PROTOCOL_TREASURY=0x...   # where protocol fees go
+export GAS_MANAGER=0x...         # who sends and tops up the gas fund
+export OPERATOR=0x...            # who pays redemptions
+export EULA_HASH=0x...           # the terms hash members accept when they join
+export GAS_FEE_BPS=25            # fixed for the life of the system; 0 to 500
+export TOKENS=0x...,0x...        # optional; ETH is always listed
+
+forge script scripts/Deploy.s.sol --tc Deploy --rpc-url $RPC_URL --broadcast
 ```
+
+Supply the sending key the way your own key handling requires; the script
+never reads a private key. It reads the deployed system back and fails
+unless every role, the treasury, the gas fee, the terms and the token list
+are as asked. The sequence, and deploying by hand, are in
+[§6 SoulBoundDeployer](docs/PROTOCOL_SPEC.md#6-soulbounddeployer).
+
+**Redemption: single or batch.** Most deployments only need
+`processRedemption`. `batchProcessRedemptions` is for volume, and for
+privacy on public redemptions, where paying many recipients in one
+transaction breaks the timing link between a code being presented and its
+payout. A batch skips a bad item and never reverts for one; settle against
+the per-item events. See [§5 Batch Redemption](docs/PROTOCOL_SPEC.md#batch-redemption).
 
 ## Testing
 

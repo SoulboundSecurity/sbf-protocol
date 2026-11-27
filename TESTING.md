@@ -1,14 +1,70 @@
-# SoulBound Finance Protocol — Test Coverage
+# SBF Protocol: Tests
 
-## Status: All Tests Passing
+Two things are described here, and they are not the same. The tests in this
+repository are published, and anyone can run them. The reference platform's
+internal suite is not published; what follows about it is a description, not
+something this repository can show.
 
-78 forge unit tests + 24 live chain smoke tests verified against local anvil.
+## Tests in this repository
 
-## Forge Unit Tests (78 tests)
+41 tests, with no test library: a failed `require` fails the test, and
+`test/Harness.sol` declares the few cheatcodes they use. Run `forge test`.
+
+`test/ClaimPool.t.sol` (17)
+
+- Redemption: pays once and only once; ETH; the redemption balance is the
+  ceiling and the gas fund is not part of it; never paid to the zero address
+  or to a pool.
+- Batch: pays the good items and skips the bad ones without reverting,
+  leaving a skipped item's hash unused; bounded in size and shape.
+- Gas fund: sent to an approved recipient; ETH; the gas fund is the ceiling
+  however much the pool holds; only approved recipients are reachable; a
+  pool token approved as a recipient only receives a transfer; a deployment
+  with no gas fee is funded by deposit.
+- Who may do what: only the operator redeems; only the gas manager spends or
+  tops up; only the controller administers; only the DepositPool funds the
+  pool; the controller rotates the operator, and the new operator gains no
+  power to administer.
+
+`test/DepositPool.t.sol` (15)
+
+- A code splits into face value, gas fee and protocol fee, in ETH and in a
+  token; an attestation works once and only for its signer.
+- `maxTotal`: a fee raised between the quote and the call is refused; a
+  member who accepts the higher fee can still generate; the view agrees with
+  the call at a rounding edge.
+- The gas fee as a deployment's choice: none, a custom rate, and the cap.
+- Withdrawal: the whole balance with no fee; still works after a token is
+  taken off the list.
+- Who may do what: only members deposit, generate and withdraw; only the
+  controller administers; the controller's powers are bounded; a treasury is
+  never a pool.
+
+`test/SoulBoundToken.t.sol` (5)
+
+- Nobody joins before terms are set or with the wrong terms; one identity
+  per address, derived on chain; a member updates only their own commitment;
+  only the DepositPool advances a nonce; only the controller administers.
+
+`test/SoulBoundDeployer.t.sol` (4)
+
+- A deployed system is linked and in the caller's hands, and the event names
+  exactly the tokens that were listed; a factory deploys once; a missing
+  role or missing terms stops the deployment; the one-shot deployment hands
+  control straight to the named controller.
+
+## The reference platform's internal suite (not published)
+
+78 forge unit tests and 24 live chain smoke tests, run against a local
+anvil. The counts and the lists below describe that suite as it stood
+before the changes listed under Pending at the end of this file. They are
+not evidence a reader of this repository can check.
+
+### Forge Unit Tests (78 tests)
 
 ### SoulBoundDeployer
 - Atomic deployment of full system (SBT + DepositPool + ClaimPool)
-- Role handoff verification (controller/operator → deployer EOA)
+- Role handoff verification (controller roles to the deploying account; operator set from the parameter)
 - Token whitelisting during deploy
 - Revert: deploy twice, zero treasury, zero EULA hash
 
@@ -88,29 +144,14 @@ current again:
 - `deploySystem` role end state: controllers on all three contracts to
   `msg.sender`, ClaimPool operator set to the `_operator` parameter (1 test)
 
-## Tests in this repository
+Cases in the lists above that no longer describe the source, to be revised
+in the internal suite with the same revision:
 
-Eleven tests, with no test library: a failed `require` fails the test. Run
-`forge test`.
-
-`test/ClaimPool.t.sol`, the gas fund:
-
-- The gas fee is sent to an approved recipient and the redemption balance
-  does not move.
-- ETH from the gas fund pays a recipient.
-- The gas fund is the ceiling, however much the pool holds.
-- Only approved recipients are reachable, and approval can be revoked.
-- A pool token approved as a recipient only receives a transfer: nothing is
-  executed as the pool, so its own balance cannot move.
-- A deployment that takes no fee is funded by deposit.
-- Only the gas manager spends or tops up.
-
-`test/DepositPool.t.sol`, the gas fee as a deployment's choice:
-
-- A deployment may take no gas fee: a code is generated, the member pays
-  face value plus the protocol fee, and the gas fund receives nothing.
-- A deployment sets its own gas fee, and the quote, the debit and the gas
-  fund all use it.
-- A quarter of a percent behaves as it always did.
-- The cap is allowed, and one basis point above it stops the deployment.
-
+- "zero account ID" and "account ID" as stored data: the identifier is
+  derived on chain at mint and is not a parameter.
+- USDT deposits: USDT is not a launch token.
+- ClaimPool "non-operator admin functions": administration is gated by the
+  controller.
+- Gas fund cases: `useGasFund` is a plain transfer to an approved recipient
+  and `useGasFundApprove` no longer exists.
+- Fee distribution "0.25% gas": the gas fee is set at deployment.

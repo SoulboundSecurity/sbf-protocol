@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0
-pragma solidity ^0.8.19;
+pragma solidity 0.8.19;
 
 import "./interfaces/ISoulBoundToken.sol";
 
@@ -17,7 +17,7 @@ contract SoulBoundToken is ISoulBoundToken {
     string private constant ACCOUNT_ID_SALT = "YOURSALT";
 
     struct SBTData {
-        bytes32 soulboundId;         // Canonically derived identifier (never raw address)
+        bytes32 soulboundId;         // Canonically derived identifier: a public hash of the address, a salt and the chain id
         bytes32 zkpCommitment;       // Privado ID ZKP commitment hash
         uint256 nonce;               // OTU generation counter (prevents replay)
         uint256 mintedAt;            // Creation timestamp
@@ -148,7 +148,7 @@ contract SoulBoundToken is ISoulBoundToken {
     /**
      * @notice Generate canonical soulboundId for an address (matches mintSBT derivation)
      * @param account Address to generate ID for
-     * @return bytes32 Deterministic hash — avoids storing raw addresses
+     * @return bytes32 Deterministic hash of the address, the salt and the chain id; public, not a secret
      */
     function generateSoulboundId(address account) external view validAddress(account) returns (bytes32) {
         return keccak256(abi.encodePacked(account, ACCOUNT_ID_SALT, block.chainid));

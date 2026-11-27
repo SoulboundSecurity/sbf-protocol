@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0
-pragma solidity ^0.8.19;
+pragma solidity 0.8.19;
 
 /**
  * @title IERC20Send — Minimal send-only interface (no transferFrom)
@@ -154,7 +154,7 @@ contract ClaimPool {
 
     /**
      * @notice Process single OTU redemption
-     * @param recipient Address to receive funds (ephemeral — not stored beyond this tx)
+     * @param recipient Address to receive funds; not kept in contract state, permanent in the Redeemed event
      * @param token Token to redeem
      * @param amount Amount to transfer
      * @param redemptionHash Hash of OTU code (idempotency/double-spend prevention)
@@ -166,6 +166,8 @@ contract ClaimPool {
         bytes32 redemptionHash
     ) external onlyOperator validAddress(recipient) {
         if (amount == 0) revert InvalidAmount();
+        // A pool is not a recipient: funds paid to either pool are credited to nobody and cannot be recovered
+        if (recipient == address(this) || recipient == depositPool) revert InvalidAddress();
         if (redemptionBalance[token] < amount) revert InsufficientBalance();
         if (processedRedemptions[redemptionHash]) revert AlreadyRedeemed();
 
@@ -200,9 +202,12 @@ contract ClaimPool {
         uint256 totalAmount = 0;
         uint256 processedCount = 0;
 
-        // Pre-calculate total (must match execution loop filter exactly)
+        // A batch never reverts for one bad item. An item is skipped, and its hash left unused, when the
+        // hash is already processed, the amount is zero, or the recipient is the zero address or a pool.
+        // Pre-calculate the total with those same filters. A hash repeated inside one batch is counted
+        // here each time and paid once below, so this can overstate and revert: it fails closed.
         for (uint256 i = 0; i < length;) {
-            if (!processedRedemptions[redemptionHashes[i]] && amounts[i] > 0 && recipients[i] != address(0)) {
+            if (!processedRedemptions[redemptionHashes[i]] && amounts[i] > 0 && _payable(recipients[i])) {
                 totalAmount += amounts[i];
             }
             unchecked { ++i; }
@@ -212,7 +217,7 @@ contract ClaimPool {
         // Process
         uint256 actualTotal = 0;
         for (uint256 i = 0; i < length;) {
-            if (processedRedemptions[redemptionHashes[i]] || amounts[i] == 0 || recipients[i] == address(0)) {
+            if (processedRedemptions[redemptionHashes[i]] || amounts[i] == 0 || !_payable(recipients[i])) {
                 unchecked { ++i; }
                 continue;
             }
@@ -287,6 +292,11 @@ contract ClaimPool {
      * @dev Shared send path for ETH (low-level call) and ERC-20 (transfer).
      *      Reverts TransferFailed on either failure mode.
      */
+    /// @dev A redemption may be paid to any address except the zero address and the two pools.
+    function _payable(address recipient) internal view returns (bool) {
+        return recipient != address(0) && recipient != address(this) && recipient != depositPool;
+    }
+
     function _transfer(address token, address to, uint256 amount) internal {
         if (token == ETH) {
             (bool success,) = to.call{value: amount}("");
