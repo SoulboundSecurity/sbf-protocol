@@ -231,8 +231,40 @@ See [TESTING.md](TESTING.md) for full test coverage documentation and contributi
 | September 2026 | Architecture-level protocol security review | Published as [Where Privacy Actually Lives](https://blog.soulbound.finance/p/where-privacy-actually-lives) |
 | October 2026 | Full-stack data-flow architecture review (internal): user, money, and points paths traced end to end across the reference platform and protocol, with trust-boundary and key-custody analysis; protocol reviewed at [`cb13cf2`](https://github.com/SoulboundSecurity/sbf-protocol/commit/cb13cf2) | Technical companion published as [Soulbound Finance: Security and Privacy](https://blog.soulbound.finance/p/soulbound-finance-security-and-privacy); `ClaimPool` role administration moved to a dedicated controller role. Full record in [`audits/2026-10-11-internal-role-administration.md`](audits/2026-10-11-internal-role-administration.md) |
 | October 2026 | Zero-semantics review (internal): every on-chain default, zero, and absent value checked against the vulnerability class in [When Zero Meant Trusted](https://blog.soulbound.finance/p/when-zero-meant-trusted-how-a-default) | No findings; deliberate zero-sentinels documented with their boundaries. Full record in [`audits/2026-10-13-zero-semantics-review.md`](audits/2026-10-13-zero-semantics-review.md) |
+| November 2026 | **Audit on sbs-engage** of the whole repository at [`ec55584`](https://github.com/SoulboundSecurity/sbf-protocol/commit/ec55584), reading this repository only, with the design as the specification states it ([`sbf-protocol-agpl3-lic_review.pdf`](audits/sbf-protocol-agpl3-lic_review.pdf), [`sbf-protocol-agpl3-lic_review.md`](audits/sbf-protocol-agpl3-lic_review.md)) | No Critical or High. 1 Medium and 2 Low, all three open and listed below |
 
 Gakarot subsequently joined Soulbound Security as Director of Blockchain Security; later reviews are internal. Further independent third-party assurance will follow alongside our wider certification programme.
+
+### Audit on sbs-engage
+
+From 2026-11-27 this repository is reviewed on sbs-engage, Soulbound
+Security's productized review harness, which runs on Claude Mythos under
+Anthropic's CVP approval. One read-only reviewing session per section,
+findings merged by root cause, severity computed from a fixed rubric, and
+a re-run against each fix. Its report and its full Markdown record are
+published in [`audits/`](audits/) as it produced them, under the filenames
+it gives them.
+
+The audit found the value paths hold: no way to overdraw the books, trap
+or mis-debit a member, or pay one redemption twice. Its findings and what
+was done with each:
+
+| ID | Finding | Severity | Disposition |
+| --- | --- | --- | --- |
+| M-1 | The gas fund's recipient list accepts either pool, so a gas fund payment sent to a pool is stranded: no function can move it | Medium | Open. Until it is fixed, the controller never approves a pool as a gas fund recipient |
+| L-1 | The deployment script's check runs before the transaction is sent and compares the result with the inputs it was given, where the documents describe it as reading the deployed system back | Low | Open. Until it is fixed, read the controller on all three contracts, the operator, the gas manager, the treasury and the gas fee from the chain after the transaction is mined, and compare them with an independent record before publishing any address |
+| L-2 | A batch of ERC-20 payouts reverts as a whole when the token refuses one recipient, where the documents say a batch never reverts for one bad item | Low | Open. Until it is fixed, simulate token payouts before queueing a batch, as for ETH |
+
+The audit was one sbs-engage run:
+
+| sbs-engage run | Revision | Read | Result |
+| --- | --- | --- | --- |
+| Audit | `ec55584` | The whole repository, in eight sections | Three findings: one Medium, two Low |
+
+`sbf-protocol-agpl3-lic_review.pdf` and `sbf-protocol-agpl3-lic_review.md`
+are the harness's report and record of that run. The record also lists
+what was observed below the reporting bar, including where the documents
+and the earlier entries in `audits/` have fallen behind the code.
 
 To report a vulnerability: **security@soulboundsecurity.io**
 
