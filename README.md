@@ -1,6 +1,6 @@
 # SBF Protocol
 
-Private, privacy-preserving transfers on-chain, built for regulatory approval. An open-source protocol that separates identity from redemption, so observers cannot link a deposit to its redemption while every transfer carries a signed, attributable statement of purpose.
+An open-source protocol that separates identity from redemption, so observers cannot link a deposit to its redemption while every transfer carries a signed, attributable statement of purpose.
 
 Built by [Soulbound Security](https://soulboundsecurity.io). Reference implementation live at [soulbound.finance](https://soulbound.finance) on Arbitrum One since April 2026.
 
