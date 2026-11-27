@@ -25,6 +25,78 @@ SoulBoundToken ◄──── DepositPool ────► ClaimPool
 
 `SoulBoundDeployer` deploys and links all three contracts atomically in a single transaction.
 
+### How a transfer works
+
+A member deposits, then generates a one-time-use code (OTU) for a face
+value. The code itself is created and checked off chain; the chain only
+holds the money and the rules for releasing it. Whoever is given the code
+presents it to the operator, which pays the face value to the address the
+recipient chooses.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Member with a Soulbound ID
+    participant D as DepositPool
+    participant T as Protocol treasury
+    participant C as ClaimPool
+    participant O as Operator, off chain
+    participant R as Recipient, any address
+    M->>D: deposit
+    Note over D: credited to the member, no fee
+    M->>D: generateOTU with a signed purpose attestation
+    D->>T: protocol fee
+    D->>C: face value and gas fee
+    Note over C: face value joins the redemption balance, gas fee joins the gas fund
+    Note over M,O: the code is made and validated off chain and never appears on chain
+    R->>O: presents the code
+    O->>C: processRedemption
+    C->>R: face value
+```
+
+This is hybrid custody. Value sits in immutable contracts, and the
+redemption side is released on the word of an off-chain operator, because
+only an off-chain service can check a code that must never appear on chain.
+The deposit side needs no one's word: a member can take their own balance
+back at any time with `emergencyWithdraw`.
+
+### Where the money sits
+
+```mermaid
+flowchart LR
+    MB["Member balance<br/>DepositPool"] -->|generateOTU| SP{"split"}
+    MB -->|"emergencyWithdraw, no fee"| MW["Member's own wallet"]
+    SP -->|"protocol fee"| TR["Protocol treasury"]
+    SP -->|"face value"| RB["Redemption balance<br/>ClaimPool"]
+    SP -->|"gas fee"| GF["Gas fund<br/>ClaimPool"]
+    RB -->|"operator pays out"| RC["Recipient"]
+    GF -->|"gas manager sends"| AR["Approved recipient"]
+    ET["ETH from the gas manager"] -->|depositGasFundETH| GF
+```
+
+Three balances, three keys. A member's deposit moves only on that member's
+own transaction. The redemption balance moves only on the operator's. The
+gas fund moves only on the gas manager's, and only to an address the
+controller has approved.
+
+### Who can do what
+
+```mermaid
+flowchart TB
+    CT["Controller<br/>a multisig"] -->|"appoints and rotates"| OP["Operator"]
+    CT -->|"appoints and rotates"| GM["Gas manager"]
+    CT -->|"curates"| WL["Gas fund recipient list"]
+    CT -->|"sets, within fixed caps"| CF["Fees, token list, treasury, terms"]
+    OP -->|"pays redemptions from"| RB["Redemption balance"]
+    GM -->|"sends to listed recipients from"| GF["Gas fund"]
+    GM -->|"tops up with ETH"| GF
+```
+
+The controller administers and never moves funds itself. The operator and
+the gas manager move funds and administer nothing. All three are high-trust
+keys: section 7 sets out what each can reach, what its compromise costs and
+how it should be held.
+
 ---
 
 ## 2. SoulBoundToken
@@ -95,6 +167,13 @@ Native ETH is always supported. ERC-20 tokens are added to a whitelist by the co
 | WBTC | `0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f` |
 | ETH | Native |
 
+Whitelist exact-transfer tokens only. Deposits and fund reception credit the
+stated amount and do not measure what arrived, which is exact for ETH and
+for standard ERC-20s such as the launch tokens above. A fee-on-transfer or
+rebasing token, or one that can turn either on later, would leave the pools
+holding less than they owe. `addToken` does not check; the controller's
+whitelist is the control.
+
 ### Deposit
 
 No fees on deposit. SBT required.
@@ -122,14 +201,30 @@ This is the on-chain component of OTU creation. It:
 
 The contract does not generate, store, or have any knowledge of the OTU code itself.
 
+**Observability.** This is not a mixer. Face values are free-form and
+public: the amount is emitted when a code is generated and again when it is
+redeemed, so an observer can correlate the two by amount, most easily for a
+distinctive one. The contracts do not hide amounts and are not meant to.
+Reducing that correlation is the job of whatever runs the protocol. The
+reference platform does it topside, with platform-defined denominations and
+an observability score shown for each transfer before it is sent.
+
 ### Fee Structure
 
-Fees are charged **on top** of the OTU amount. A 100 USDC OTU with charitable tier costs 101.25 USDC from the user's balance.
+Fees are charged **on top** of the OTU amount. At a 25 bps gas fee, a 100 USDC OTU with charitable tier costs 101.25 USDC from the user's balance.
 
 | Component | Charitable | Commercial | Mutable |
 |-----------|-----------|------------|---------|
 | Protocol fee | 100 bps (1.00%) | 200 bps (2.00%) | Yes, by controller, max 500 bps |
-| Gas fee | 25 bps (0.25%) | 25 bps (0.25%) | No, immutable constant |
+| Gas fee | set at deployment | set at deployment | No. Chosen once, in the DepositPool constructor, and immutable from then on |
+
+**The gas fee is a deployment's choice.** `GAS_FEE_BPS` is passed to
+`deploySystem` and fixed in the DepositPool at construction. It can be any
+value from zero to `MAX_GAS_FEE_BPS` (500 bps). What suits depends on the
+chain's gas costs and on how the deployment pays for its operation: the
+reference deployment uses 25 bps; a deployment that charges its members no
+gas fee sets zero and funds its gas fund directly (section 5). Nobody can
+change it after deployment, the controller included.
 
 `commercialEnabled` is `false` at launch. Calls with `FeeTier.COMMERCIAL` revert until the controller enables it.
 
@@ -239,7 +334,7 @@ ClaimPool receives funds exclusively from DepositPool via two explicit functions
 
 These update per-token accounting:
 - `redemptionBalance[token]` — available for OTU redemptions
-- `gasFundBalance[token]` — reserved for future DeFi operations (AAVE yield, gas subsidies)
+- `gasFundBalance[token]`: the gas fund, which pays for the deployment's on-chain operation (see Gas Fund below)
 
 ### Redemption
 
@@ -261,26 +356,45 @@ Processes multiple redemptions in a single transaction. Single token per batch f
 
 ### Gas Fund
 
-Two flavors for different integration shapes. Gas manager only. Both withdraw
-from `gasFundBalance[token]` and execute a call against `target`.
+The gas fund pays for running the deployment on chain: the operator's gas
+for redemptions, and a member's gas if the deployment chooses to subsidise
+it. It has two sources and one way out.
 
-`useGasFund(token, amount, target, data, purpose)` — **push-style.** Transfers
-tokens directly to `target`, then calls. Use for targets that accept pushed
-tokens: EOA wallets, custom receiver contracts, off-chain swap intermediaries.
-ETH supported.
+```mermaid
+flowchart LR
+    RK["Gas fee on each code<br/>in the code's token"] --> GF[("Gas fund")]
+    EH["ETH held by the gas manager<br/>bought with the gas fee,<br/>or supplied by the deployment"] -->|depositGasFundETH| GF
+    GF -->|"useGasFund, token"| GW["Gas manager's wallet<br/>or a swap desk"]
+    GW -.->|"swaps to ETH"| EH
+    GF -->|"useGasFund, ETH"| OW["Operator's wallet<br/>pays redemption gas"]
+    GF -->|"useGasFund, ETH"| MS["A member's gas<br/>if subsidised"]
+```
 
-`useGasFundApprove(token, amount, target, data, purpose)` — **pull-style.**
-Grants `target` an allowance, executes the call (which is expected to pull via
-`transferFrom`), then resets the allowance to zero. Use for any DeFi protocol
-that follows the standard ERC-20 allowance pattern: Aave `Pool.supply`,
-Compound `cToken.mint`, Uniswap router swaps, etc. ETH not supported (use
-`useGasFund` for native).
+`useGasFund(token, amount, target, purpose)` sends `amount` of `token` from
+the gas fund to `target`. Gas manager only. `target` must be on the
+controller's recipient list, and `amount` cannot exceed
+`gasFundBalance[token]`. It is a plain transfer. ETH supported.
 
-**Token compliance.** `useGasFundApprove` requires standard ERC-20 `approve`
-behavior — the function MUST return `bool`. Non-compliant tokens that omit
-the bool return from `approve()` (notably USDT) are explicitly NOT supported
-and will revert the EVM ABI decode. The protocol does not muddy this code
-path to accommodate tokens that fail to write proper ERC-20.
+`depositGasFundETH()` credits ETH sent by the gas manager to the ETH gas
+fund. A plain ETH transfer from the gas manager's address is credited the
+same way. ETH from any other sender, except the DepositPool, is refused.
+
+**What the gas manager can reach.** The gas fund, and nothing else.
+ClaimPool executes nothing on the gas manager's behalf: `useGasFund` takes
+no call data and grants no allowance. Anything done with the funds after
+they leave, a swap to ETH for instance, is done by the recipient from its
+own address. This is deliberate. A contract that makes calls someone else
+wrote lends that caller its whole authority, and this contract also holds
+the redemption balance.
+
+**The working cycle.** Gas fees accrue in whatever tokens members use. The
+gas manager sends a token's gas fund to a listed address it controls, swaps
+it to ETH there, and deposits the ETH back. ETH in the gas fund is then
+sent to the operator's wallet as it needs gas.
+
+**A deployment that takes little or no fee** still has operating costs. It
+funds the gas fund directly: the gas manager deposits ETH and sends it where
+it is needed. The role matters whether or not there is a rake to collect.
 
 ### Access Control
 
@@ -290,7 +404,7 @@ path to accommodate tokens that fail to write proper ERC-20.
 | `processRedemption` | Operator |
 | `batchProcessRedemptions` | Operator |
 | `useGasFund` | Gas manager |
-| `useGasFundApprove` | Gas manager |
+| `depositGasFundETH` | Gas manager |
 | `setDepositPool` | Controller (one-time) |
 | `setGasManager` | Controller |
 | `setApprovedTarget` | Controller |
@@ -301,7 +415,7 @@ Role administration is separated from role use. The operator is a pure
 execution key: it processes redemptions and nothing else. The controller
 (multisig custody expected, matching the controller role on the other
 contracts) rotates the operator and gas manager, curates the gas fund
-target whitelist, and can never move funds directly. A compromised or
+recipient list, and can never move funds directly. A compromised or
 lost operator key is rotated out by the controller rather than holding
 the role irrecoverably; rotation is a break-glass or planned-migration
 action, not routine hygiene.
@@ -333,17 +447,39 @@ routine hygiene.
 
 Deploys all three contracts and configures their linkages atomically.
 
-`deploySystem(protocolTreasury, gasManager, operator, eulaHash, tokens[])`
+`deploySystem(protocolTreasury, gasManager, operator, eulaHash, gasFeeBps, tokens[])`
 
 Execution order:
 
-1. Deploy `SoulBoundToken(controller = msg.sender)`
-2. Deploy `DepositPool(sbt, controller = msg.sender)`
+1. Deploy `SoulBoundToken` with the deployer contract as controller
+2. Deploy `DepositPool` with the deployer contract as controller
 3. Deploy `ClaimPool()` (deployer contract holds controller + operator during wiring)
 4. Link: SBT → DepositPool, DepositPool → ClaimPool + Treasury, ClaimPool → DepositPool + Gas Manager
 5. Set EULA hash on SBT
 6. Whitelist provided tokens on DepositPool
-7. Set `operator` on ClaimPool, then transfer ClaimPool controller to `msg.sender`
+7. Set `operator` on ClaimPool from the parameter
+8. Transfer the controller role on all three contracts to `msg.sender`
+
+```mermaid
+sequenceDiagram
+    participant E as Deploying account
+    participant F as SoulBoundDeployer
+    participant S as SoulBoundToken
+    participant D as DepositPool
+    participant C as ClaimPool
+    E->>F: deploySystem
+    F->>S: deploy, factory holds controller
+    F->>D: deploy with the chosen gas fee, factory holds controller
+    F->>C: deploy, factory holds controller and operator
+    F->>S: link DepositPool, set terms hash
+    F->>D: link ClaimPool, set treasury, list tokens
+    F->>C: link DepositPool, set gas manager
+    F->>C: set operator from the parameter
+    F->>S: hand controller to the deploying account
+    F->>D: hand controller to the deploying account
+    F->>C: hand controller to the deploying account
+    Note over E,C: one transaction, and any failure reverts all of it
+```
 
 If any step fails, the entire transaction reverts. No partial deployments.
 The operator address is set directly to its final value during the atomic
@@ -357,7 +493,7 @@ multisig; drain the EOA. When execution infrastructure is ready, the
 multisig appoints the production operator key via `changeOperator`. Every
 role remains recoverable by the multisig thereafter.
 
-Post-deployment, the deployer EOA holds controller (SBT, DepositPool) and operator (ClaimPool) roles. These should be transferred to a multisig.
+Post-deployment, the deploying account holds the controller role on all three contracts, and the operator is whatever address was passed in. The controller roles should be transferred to a multisig.
 
 ---
 
@@ -368,6 +504,20 @@ contract has a controller, the controller administers that contract's
 roles and parameters, and administrative authority never travels with the
 roles it administers.
 
+**These are high-trust keys.** The protocol does not remove trust from its
+privileged roles; it bounds what each can reach and makes each replaceable.
+Each key below is to be held as what it is: a key that can move, or appoint
+who moves, other people's value.
+
+| Key | What it reaches | If it is compromised | Hold it as |
+|-----|-----------------|----------------------|------------|
+| Controller | No funds directly. It appoints the operator and the gas manager, lists gas fund recipients, and sets fees and tokens within caps | The deployment: an attacker appoints its own operator | The root of trust. A 3-of-4 multisig or similar |
+| Operator | The whole redemption balance, to any address | The redemption balance, until the controller rotates the key | A money-moving key: generated in isolation, held in signing infrastructure that can sign redemptions and nothing else |
+| Gas manager | The whole gas fund, to controller-listed recipients only | The gas fund, to the listed recipients, until the controller rotates the key | A money-moving key, with the same care as the operator |
+
+A member's deposit is outside all three: it moves only on the member's own
+transaction, and `emergencyWithdraw` needs no one's cooperation.
+
 **Controller** (all contracts): On SBT and DepositPool, can update EULA,
 modify fee rates (capped), toggle commercial tier, add/remove tokens, and
 set the treasury address. On ClaimPool, appoints the operator and gas
@@ -375,14 +525,31 @@ manager and curates the gas fund target whitelist. Cannot access user
 funds, cannot generate OTUs on behalf of users, cannot process
 redemptions, cannot spend the gas fund. Multisig custody expected.
 
+**The controller is the root of trust.** It moves no funds itself, but it
+appoints the two roles that do, so whoever holds the controller holds the
+deployment. No contract change alters that: something has to be able to
+replace a lost or stolen operator key, and whatever can do that can also
+appoint one. The control is custody. Recommendations for any deployment:
+
+- Hold the controller in a multisig: 3-of-4 or similar, with each signer on
+  a separate device and, where possible, in a separate place.
+- Never a single key, and never the same key as the operator or the gas
+  manager.
+- Hand the controller roles over from the deploying account to the multisig
+  before the pools take any deposit.
+- Treat every controller action as a governed change: a new operator, a new
+  gas manager, a gas fund recipient, a fee or a token.
+
 **Operator** (ClaimPool): Can process redemptions and batch redemptions,
 and nothing else. A pure execution key held by the backend application.
 The operator can send funds from ClaimPool's redemption balance to
 arbitrary addresses — this is by design, as the operator is the bridge
 between off-chain OTU validation and on-chain fund transfer.
 
-**Gas Manager** (ClaimPool): Can deploy the gas fund to
-controller-approved targets only. Cannot access the redemption balance.
+**Gas Manager** (ClaimPool): Can send the gas fund to controller-approved
+recipients, and top it up with ETH. Cannot access the redemption balance:
+the contract executes nothing on its behalf, so its reach is the gas fund
+by construction (section 5).
 
 The system assumes the operator is honest. A compromised operator can
 drain the ClaimPool redemption balance until the controller rotates it

@@ -56,10 +56,13 @@ contract SoulBoundDeployer {
     /**
      * @notice Deploy complete SoulBound Finance system atomically
      * @param _protocolTreasury Address to receive protocol fees
-     * @param _gasManager Address that manages gas fund for DeFi operations
+     * @param _gasManager Address that sends the gas fund to approved recipients and tops it up
      * @param _operator ClaimPool operator; set directly to its final value and
      *        rotatable by the ClaimPool controller thereafter
      * @param _eulaHash Initial EULA hash for SBT minting gate
+     * @param _gasFeeBps Gas fee for this deployment, in basis points of each
+     *        code's face value; fixed once deployed, zero allowed, capped by
+     *        DepositPool.MAX_GAS_FEE_BPS
      * @param _tokens ERC-20 token addresses to whitelist (ETH is automatic)
      * @return _sbt SoulBoundToken address
      * @return _deposit DepositPool address
@@ -76,6 +79,7 @@ contract SoulBoundDeployer {
         address _gasManager,
         address _operator,
         bytes32 _eulaHash,
+        uint256 _gasFeeBps,
         address[] calldata _tokens
     ) external returns (
         address _sbt,
@@ -94,7 +98,7 @@ contract SoulBoundDeployer {
         SoulBoundToken sbt = new SoulBoundToken(address(this));
         if (address(sbt) == address(0)) revert DeploymentFailed();
 
-        DepositPool deposit = new DepositPool(address(sbt), address(this));
+        DepositPool deposit = new DepositPool(address(sbt), address(this), _gasFeeBps);
         if (address(deposit) == address(0)) revert DeploymentFailed();
 
         ClaimPool claim = new ClaimPool();

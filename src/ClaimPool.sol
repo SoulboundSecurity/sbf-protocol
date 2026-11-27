@@ -10,19 +10,14 @@ interface IERC20Send {
 }
 
 /**
- * @title IERC20Approve — Minimal approve interface for pull-style integrations
- */
-interface IERC20Approve {
-    function approve(address spender, uint256 amount) external returns (bool);
-}
-
-/**
  * @title ClaimPool
  * @notice Processes anonymous OTU redemptions across multiple tokens
  * @dev Role model (docs/PROTOCOL_SPEC.md sections 5 and 7): the controller
- *      administers roles and the gas fund target whitelist and can never move
- *      funds; the operator executes redemptions and nothing else; the gas
- *      manager spends the gas fund against the controller-curated whitelist.
+ *      administers roles and the gas fund recipient whitelist and can never
+ *      move funds; the operator executes redemptions and nothing else; the gas
+ *      manager sends the gas fund to controller-approved recipients and tops
+ *      it up with ETH. This contract never executes a call on the gas
+ *      manager's behalf, so that role cannot reach the redemption balance.
  *      All role changes carry appointment semantics — administrative authority
  *      never travels with the role it administers.
  * @custom:security-contact security@soulbound.finance
@@ -32,7 +27,7 @@ contract ClaimPool {
 
     address public operator;           // Backend operator (processes redemptions)
     address public depositPool;        // Only source of inbound funds
-    address public gasManager;         // Can use gas fund for DeFi ops
+    address public gasManager;         // Sends the gas fund to approved recipients; tops it up with ETH
     address public controller;         // Role administration
     address public constant ETH = address(0);
 
@@ -50,7 +45,7 @@ contract ClaimPool {
     // Security
     uint256 public maxBatchSize;
     mapping(bytes32 => bool) public processedRedemptions;   // Double-spend prevention
-    mapping(address => bool) public approvedTargets;       // For gas fund operations, whitelist of approved target addresses (defense in depth)
+    mapping(address => bool) public approvedTargets;       // Controller-approved recipients of the gas fund
 
     // ─── Events ────────────────────────────────────────────────────────
 
@@ -243,7 +238,10 @@ contract ClaimPool {
     // ─── Gas Fund Operations ───────────────────────────────────────────
 
     /**
-     * @notice Deposit ETH into gas fund — for swap proceeds or direct top-ups
+     * @notice Deposit ETH into the gas fund
+     * @dev How the gas fund is topped up: with ETH bought with the rake, or
+     *      with ETH the deployment supplies itself. A deployment that takes
+     *      no rake funds its operations this way alone.
      */
     function depositGasFundETH() external payable onlyGasManager {
         if (msg.value == 0) revert InvalidAmount();
@@ -254,21 +252,22 @@ contract ClaimPool {
     }
 
     /**
-     * @notice Use gas fund — push-style. Transfers tokens to target, then calls target.
-     * @param token Token to use from gas fund (ETH = address(0))
-     * @param amount Amount to use
-     * @param target Recipient address — must accept pushed tokens directly
-     *               (EOA wallets, custom receiver contracts, or any target that does
-     *               NOT rely on transferFrom to pull). For pull-style targets like
-     *               Aave / Compound / Uniswap, use useGasFundApprove instead.
-     * @param data Optional call data executed against target after transfer (no-op if empty)
-     * @param purpose Description for audit trail
+     * @notice Send part of the gas fund to a controller-approved recipient
+     * @dev A plain transfer, bounded by the gas fund's balance of `token`.
+     *      This contract executes nothing on the gas manager's behalf: no
+     *      call data, no allowance. Whatever is done with the funds (a swap
+     *      to ETH, paying the operator's gas, subsidising a member's) is
+     *      done by the recipient, from its own address. That is what keeps
+     *      this role's reach to the gas fund and nothing else.
+     * @param token Token to send from the gas fund (ETH = address(0))
+     * @param amount Amount to send
+     * @param target Recipient; must be on the controller's whitelist
+     * @param purpose Description for the audit trail
      */
     function useGasFund(
         address token,
         uint256 amount,
         address target,
-        bytes calldata data,
         string calldata purpose
     ) external onlyGasManager validAddress(target) {
         if (amount == 0) revert InvalidAmount();
@@ -277,58 +276,7 @@ contract ClaimPool {
 
         gasFundBalance[token] -= amount;
 
-        if (token == ETH) {
-            (bool success,) = target.call{value: amount}(data);
-            if (!success) revert TransferFailed();
-        } else {
-            // For ERC-20 gas fund operations, transfer tokens then call
-            bool success = IERC20Send(token).transfer(target, amount);
-            if (!success) revert TransferFailed();
-            if (data.length > 0) {
-                (bool callSuccess,) = target.call(data);
-                if (!callSuccess) revert TransferFailed();
-            }
-        }
-
-        emit GasFundUsed(token, target, amount, purpose);
-    }
-
-    /**
-     * @notice Use gas fund — pull-style. Grants target an allowance, executes call, resets allowance to zero.
-     * @param token ERC-20 token from gas fund (ETH not supported — use useGasFund for native)
-     * @param amount Amount to make available to target via allowance
-     * @param target Contract that pulls tokens via transferFrom (Aave Pool.supply, Compound cToken.mint,
-     *               Uniswap router swaps, etc.)
-     * @param data Call data executed against target after approval — required (zero-length reverts)
-     * @param purpose Description for audit trail
-     * @dev Non-compliant tokens that omit the bool return from approve() (e.g. USDT) are
-     *      explicitly NOT supported. The bool return is required by ERC-20; tokens that
-     *      omit it will revert the EVM ABI decode and this function will revert. Use a
-     *      compliant token or a wrapper. We do not muddy this code path to accommodate
-     *      tokens that fail to write proper ERC-20.
-     */
-    function useGasFundApprove(
-        address token,
-        uint256 amount,
-        address target,
-        bytes calldata data,
-        string calldata purpose
-    ) external onlyGasManager validAddress(target) {
-        if (amount == 0) revert InvalidAmount();
-        if (!approvedTargets[target]) revert TargetNotWhitelisted();
-        if (token == ETH) revert InvalidAddress();
-        if (gasFundBalance[token] < amount) revert InsufficientBalance();
-        if (data.length == 0) revert InvalidArrayLength();
-
-        gasFundBalance[token] -= amount;
-
-        if (!IERC20Approve(token).approve(target, amount)) revert TransferFailed();
-
-        (bool callSuccess,) = target.call(data);
-        if (!callSuccess) revert TransferFailed();
-
-        // Reset allowance to zero — defense in depth against any residual approval
-        if (!IERC20Approve(token).approve(target, 0)) revert TransferFailed();
+        _transfer(token, target, amount);
 
         emit GasFundUsed(token, target, amount, purpose);
     }
@@ -404,10 +352,9 @@ contract ClaimPool {
     }
 
     /**
-     * @notice Approve or revoke a target for gas fund operations
-     * @dev Controller-curated whitelist consumed by useGasFund and
-     *      useGasFundApprove; bounds where gas fund value can exit. See
-     *      docs/PROTOCOL_SPEC.md section 5.
+     * @notice Approve or revoke a recipient of the gas fund
+     * @dev Controller-curated whitelist consumed by useGasFund; bounds where
+     *      gas fund value can exit. See docs/PROTOCOL_SPEC.md section 5.
      * @param target Address to approve or revoke
      * @param approved True to approve, false to revoke
      */

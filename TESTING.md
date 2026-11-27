@@ -87,3 +87,30 @@ current again:
   new operator gains it (1 test)
 - `deploySystem` role end state: controllers on all three contracts to
   `msg.sender`, ClaimPool operator set to the `_operator` parameter (1 test)
+
+## Tests in this repository
+
+Eleven tests, with no test library: a failed `require` fails the test. Run
+`forge test`.
+
+`test/ClaimPool.t.sol`, the gas fund:
+
+- The gas fee is sent to an approved recipient and the redemption balance
+  does not move.
+- ETH from the gas fund pays a recipient.
+- The gas fund is the ceiling, however much the pool holds.
+- Only approved recipients are reachable, and approval can be revoked.
+- A pool token approved as a recipient only receives a transfer: nothing is
+  executed as the pool, so its own balance cannot move.
+- A deployment that takes no fee is funded by deposit.
+- Only the gas manager spends or tops up.
+
+`test/DepositPool.t.sol`, the gas fee as a deployment's choice:
+
+- A deployment may take no gas fee: a code is generated, the member pays
+  face value plus the protocol fee, and the gas fund receives nothing.
+- A deployment sets its own gas fee, and the quote, the debit and the gas
+  fund all use it.
+- A quarter of a percent behaves as it always did.
+- The cap is allowed, and one basis point above it stops the deployment.
+

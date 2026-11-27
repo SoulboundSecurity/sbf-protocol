@@ -38,12 +38,57 @@ See [§1 System Overview](docs/PROTOCOL_SPEC.md#1-system-overview) for the full 
            │
 ┌──────────▼───────────┐
 │   ClaimPool          │  Outflow. Operator-processed redemptions.
-│                      │  Batch processing. Gas fund, deployable only to
-│                      │  whitelisted targets.
+│                      │  Batch processing. Gas fund, sent only to
+│                      │  controller-approved recipients.
 └──────────────────────┘
 
 Deployment: SoulBoundDeployer, atomic deploy + link in a single tx.
 ```
+
+### How a transfer works
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Member with a Soulbound ID
+    participant D as DepositPool
+    participant C as ClaimPool
+    participant O as Operator, off chain
+    participant R as Recipient, any address
+    M->>D: deposit
+    M->>D: generateOTU with a signed purpose attestation
+    D->>C: face value and gas fee, protocol fee goes to the treasury
+    Note over M,O: the one-time-use code is made and validated off chain and never appears on chain
+    R->>O: presents the code
+    O->>C: processRedemption
+    C->>R: face value
+```
+
+This is hybrid custody: value sits in immutable contracts and the
+redemption side is released on the word of an off-chain operator, because
+only an off-chain service can check a code that must never appear on chain.
+A member can always take their own deposit back with `emergencyWithdraw`.
+
+### Who holds what
+
+| Role | Holds | Can | Cannot |
+|------|-------|-----|--------|
+| Member | Their own deposit | Deposit, generate a code, withdraw their balance at any time | Touch anyone else's balance |
+| Operator | The redemption balance | Pay redemptions, singly or in batches | Administer roles, reach the gas fund |
+| Gas manager | The gas fund | Send it to controller-approved recipients, top it up with ETH | Reach the redemption balance: the contract executes nothing on its behalf |
+| Controller (a 3-of-4 multisig or similar) | No funds | Appoint and rotate the operator and gas manager, curate the gas fund recipient list, set fees within caps, manage the token list | Move funds directly |
+
+The operator, the gas manager and the controller are high-trust keys. The
+protocol bounds what each can reach and lets each be replaced; it does not
+make any of them harmless. The controller is the root of trust: it moves no
+funds, but it appoints the roles that do. Hold it in a multisig, never a
+single key, and hand it over before the pools take deposits. See
+[Role and Trust Model](docs/PROTOCOL_SPEC.md#7-role-and-trust-model).
+
+The specification has the diagrams for [where the money sits](docs/PROTOCOL_SPEC.md#where-the-money-sits),
+[who can do what](docs/PROTOCOL_SPEC.md#who-can-do-what),
+[the gas fund](docs/PROTOCOL_SPEC.md#gas-fund) and
+[deployment](docs/PROTOCOL_SPEC.md#6-soulbounddeployer).
 
 ### SoulBoundToken
 
@@ -59,7 +104,7 @@ See [§3 DepositPool](docs/PROTOCOL_SPEC.md#3-depositpool) and [§4 EIP-712 Fee 
 
 ### ClaimPool
 
-Holds redemption funds and the gas reserve. Redemptions are processed by a privileged Operator role, the bridge between off-chain OTU validation and on-chain fund release. Supports single and [batch redemptions](docs/PROTOCOL_SPEC.md#batch-redemption). The gas fund is a separate balance for protocol operations and can be deployed only to Operator-approved targets.
+Holds redemption funds and the gas reserve. Redemptions are processed by a privileged Operator role, the bridge between off-chain OTU validation and on-chain fund release. Supports single and [batch redemptions](docs/PROTOCOL_SPEC.md#batch-redemption). The gas fund is a separate balance that pays for the deployment's on-chain operation. The gas manager can send it only to controller-approved recipients and can top it up with ETH, so a deployment that takes little or no fee can still fund its own gas.
 
 See [§5 ClaimPool](docs/PROTOCOL_SPEC.md#5-claimpool) and [§7 Operator Trust Model](docs/PROTOCOL_SPEC.md#7-operator-trust-model).
 
@@ -67,12 +112,29 @@ See [§5 ClaimPool](docs/PROTOCOL_SPEC.md#5-claimpool) and [§7 Operator Trust M
 
 Fees are bound to declared purpose. Every OTU generation requires an EIP-712 signed attestation, which the contract verifies and records on-chain before applying the matching fee tier. No OTU can be generated without one. Fees are charged **on top** of the OTU face value, not deducted from it. See [§3 Fee Structure](docs/PROTOCOL_SPEC.md#fee-structure).
 
-| Declared purpose | Protocol fee | Gas fee | Total | Status |
+| Declared purpose | Protocol fee | Gas fee | Total at the reference gas fee | Status |
 |------------------|-------------|---------|-------|--------|
-| Personal, non-commercial and charitable | 1.00% | 0.25% | 1.25% | Live |
-| Commercial and enterprise | 2.00% | 0.25% | 2.25% | Disabled at deployment; enabled only upon regulatory approval |
+| Personal, non-commercial and charitable | 1.00% | set at deployment | 1.25% | Live |
+| Commercial and enterprise | 2.00% | set at deployment | 2.25% | Disabled at deployment; enabled only upon regulatory approval |
 
-The gas fee (0.25%) is a contract constant. Protocol fees are adjustable by the controller multisig and hard-capped at 5% per tier in the contract.
+The gas fee is chosen when a system is deployed and cannot change afterwards. It is whatever suits the chain and the operating model, from zero up to a 5% cap; the reference deployment uses 0.25%. A deployment that takes no gas fee funds its own gas through the gas manager. Protocol fees are adjustable by the controller multisig and hard-capped at 5% per tier in the contract.
+
+## Gotchas
+
+**Whitelist exact-transfer tokens only.** The pools credit the amount a
+transfer states, not the amount that arrives. That is exact for native ETH
+and for standard ERC-20s. This is stablecoin-first infrastructure, built
+around USDC and DAI, with ETH and WBTC as the reference non-stable assets;
+none of them carries this risk. A token that takes a fee on transfer,
+rebases, or can turn either on later would leave the pools holding less
+than they owe, and the last members out would be short. `addToken` does
+not check for this. The controller's whitelist is the control: integrator
+beware.
+
+**Amounts are public.** This is not a mixer. A code's face value is visible
+on chain when it is generated and when it is redeemed. Reducing how easily
+the two can be matched is done by whatever runs the protocol, not by the
+contracts; see [Observability](docs/PROTOCOL_SPEC.md#otu-generation).
 
 ## Repository Structure
 

@@ -31,8 +31,9 @@ interface IClaimPool {
  *        2. OTU amount + gas fee → ClaimPool (via receiveFunds/receiveFundsETH)
  *
  *      Fee structure (on top of OTU amount):
- *        Charitable: 1.00% protocol + 0.25% gas = 1.25% total
- *        Commercial: 2.00% protocol + 0.25% gas = 2.25% total (disabled at launch)
+ *        Charitable: 1.00% protocol, plus the deployment's gas fee
+ *        Commercial: 2.00% protocol, plus the deployment's gas fee (disabled at launch)
+ *        The gas fee is set at deployment and fixed after; zero is allowed.
  *
  * @custom:security-contact security@soulbound.finance
  */
@@ -69,7 +70,8 @@ contract DepositPool {
     address public constant ETH = address(0);     // Sentinel for native ETH
 
     // Fee configuration (basis points)
-    uint256 public constant GAS_FEE_BPS = 25;     // 0.25% — always, immutable
+    uint256 public immutable GAS_FEE_BPS;         // Set at deployment, fixed after; zero is allowed
+    uint256 public constant MAX_GAS_FEE_BPS = 500; // The most a deployment may set: 5%, as for the protocol fee
     uint256 public constant BPS_DENOMINATOR = 10000;
 
     // Per-tier protocol fee (modifiable by controller, capped at 5%)
@@ -158,12 +160,23 @@ contract DepositPool {
      * @param _sbtContract SoulBoundToken address (immutable)
      * @param _controller Controller address (multisig custody expected)
      */
-    constructor(address _sbtContract, address _controller)
+    /**
+     * @param _sbtContract The identity token that gates deposits
+     * @param _controller Initial controller
+     * @param _gasFeeBps The gas fee for this deployment, in basis points of
+     *        each code's face value. Chosen once, for the chain and the
+     *        operating model, and fixed from then on. Zero is allowed: a
+     *        deployment that takes no gas fee funds its gas fund directly
+     *        (ClaimPool.depositGasFundETH). Capped at MAX_GAS_FEE_BPS.
+     */
+    constructor(address _sbtContract, address _controller, uint256 _gasFeeBps)
         validAddress(_sbtContract)
         validAddress(_controller)
     {
+        if (_gasFeeBps > MAX_GAS_FEE_BPS) revert FeeTooHigh();
         sbtContract = ISoulBoundToken(_sbtContract);
         controller = _controller;
+        GAS_FEE_BPS = _gasFeeBps;
 
         // Native ETH always supported
         supportedTokens[ETH] = true;
@@ -247,7 +260,7 @@ contract DepositPool {
      * @notice Generate OTU with per-transaction fee attestation
      * @param token Token address (address(0) for ETH)
      * @param amount OTU face value — fees are charged ON TOP
-     * @param tier CHARITABLE (1% + 0.25%) or COMMERCIAL (2% + 0.25%, when enabled)
+     * @param tier CHARITABLE or COMMERCIAL (when enabled); the tier's protocol fee and the deployment's gas fee are charged on top
      * @param attestationSig EIP-712 signature from user attesting to purpose
      */
     function generateOTU(
