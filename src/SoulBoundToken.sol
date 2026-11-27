@@ -9,19 +9,19 @@ import "./interfaces/ISoulBoundToken.sol";
  * @dev One SBT per address, derived canonically from msg.sender at mint:
  *      identity cannot be minted on behalf of another address and soulboundIds
  *      cannot collide or be chosen. See docs/PROTOCOL_SPEC.md section 2.
- * @custom:security-contact security@soulbound.finance
+ * @custom:security-contact security@soulboundsecurity.io
  */
 contract SoulBoundToken is ISoulBoundToken {
-    /// @dev Fork deployments MUST set a unique salt before deploying: the salt
-    ///      namespaces soulboundId derivation per deployment.
-    string private constant ACCOUNT_ID_SALT = "YOURSALT";
+    /// @dev Namespaces soulboundId derivation per deployment. Set at
+    ///      construction, fixed from then on, never zero.
+    bytes32 private immutable ACCOUNT_ID_SALT;
 
     struct SBTData {
         bytes32 soulboundId;         // Canonically derived identifier: a public hash of the address, a salt and the chain id
         bytes32 zkpCommitment;       // Privado ID ZKP commitment hash
         uint256 nonce;               // OTU generation counter (prevents replay)
         uint256 mintedAt;            // Creation timestamp
-        bytes32 eulaHash;            // Hash of EULA accepted at mint
+        bytes32 eulaHash;            // Hash of the EULA the member last accepted: at mint, or since
         bool exists;                 // Existence flag
     }
 
@@ -33,6 +33,7 @@ contract SoulBoundToken is ISoulBoundToken {
     // Current EULA — must match at mint time
     bytes32 public currentEulaHash;
     address public controller;
+    address public pendingController;  // Nominated by the controller; holds nothing until it accepts
 
     // Events
     event SBTMinted(
@@ -45,12 +46,13 @@ contract SoulBoundToken is ISoulBoundToken {
     event NonceIncremented(address indexed owner, uint256 newNonce);
     event DepositPoolSet(address indexed depositPool);
     event EulaUpdated(bytes32 indexed oldHash, bytes32 indexed newHash);
+    event EulaAccepted(address indexed owner, bytes32 indexed eulaHash);
     event ZKPCommitmentUpdated(address indexed owner, bytes32 newCommitment);
     event ControllerTransferred(address indexed oldController, address indexed newController);
 
     // Errors
     error SBTAlreadyExists();
-    error InvalidZKPCommitment();
+    error InvalidSalt();
     error SBTNotFound();
     error UnauthorizedAccess();
     error DepositPoolAlreadySet();
@@ -78,9 +80,14 @@ contract SoulBoundToken is ISoulBoundToken {
      * @dev Controller is the SoulBoundDeployer contract during an atomic system
      *      deploy, handed off before deploySystem returns.
      * @param _controller Initial controller address
+     * @param _salt Namespaces this deployment's identifiers: the deployer's
+     *        own choice, any 32-byte value unique to the deployment. Zero is
+     *        refused.
      */
-    constructor(address _controller) validAddress(_controller) {
+    constructor(address _controller, bytes32 _salt) validAddress(_controller) {
+        if (_salt == bytes32(0)) revert InvalidSalt();
         controller = _controller;
+        ACCOUNT_ID_SALT = _salt;
     }
 
     // ─── EULA Management ───────────────────────────────────────────────
@@ -129,15 +136,31 @@ contract SoulBoundToken is ISoulBoundToken {
         emit SBTMinted(msg.sender, derivedSoulboundId, _zkpCommitment, _eulaHash, block.timestamp);
     }
 
+    /**
+     * @notice Accept the current terms, as an existing member
+     * @dev Records the acceptance and gates nothing. Whether a member who
+     *      joined under earlier terms must accept the current ones before
+     *      being served is the deployment's policy, applied off chain.
+     * @param _eulaHash Must match currentEulaHash: the member states which
+     *        terms they are accepting
+     */
+    function acceptEula(bytes32 _eulaHash) external {
+        if (!_sbtRegistry[msg.sender].exists) revert SBTNotFound();
+        if (_eulaHash != currentEulaHash) revert EulaMismatch();
+
+        _sbtRegistry[msg.sender].eulaHash = _eulaHash;
+        emit EulaAccepted(msg.sender, _eulaHash);
+    }
+
     // ─── ZKP Commitment ────────────────────────────────────────────────
 
     /**
-     * @notice Update ZKP commitment after Privado ID verification
-     * @param _zkpCommitment New ZKP commitment hash
+     * @notice Set, replace or clear the caller's ZKP commitment
+     * @param _zkpCommitment New ZKP commitment hash; bytes32(0) clears it,
+     *        which returns the record to what mint allows
      */
     function updateZKPCommitment(bytes32 _zkpCommitment) external {
         if (!_sbtRegistry[msg.sender].exists) revert SBTNotFound();
-        if (_zkpCommitment == bytes32(0)) revert InvalidZKPCommitment();
 
         _sbtRegistry[msg.sender].zkpCommitment = _zkpCommitment;
         emit ZKPCommitmentUpdated(msg.sender, _zkpCommitment);
@@ -195,13 +218,26 @@ contract SoulBoundToken is ISoulBoundToken {
     }
 
     /**
-     * @notice Transfer controller role (for multisig migration)
+     * @notice Nominate a new controller. The role moves when the nominee
+     *         calls acceptController, and not before; a later nomination
+     *         replaces an earlier one.
      * @param _newController New controller address
      */
     function transferController(address _newController) external onlyController validAddress(_newController) {
+        pendingController = _newController;
+    }
+
+    /**
+     * @notice Take the controller role, as the address the controller nominated
+     * @dev The handover is complete only here, so a role can never pass to an
+     *      address that cannot act.
+     */
+    function acceptController() external {
+        if (msg.sender != pendingController) revert UnauthorizedAccess();
         address old = controller;
-        controller = _newController;
-        emit ControllerTransferred(old, _newController);
+        controller = msg.sender;
+        pendingController = address(0);
+        emit ControllerTransferred(old, msg.sender);
     }
 
     // ─── View Functions ────────────────────────────────────────────────

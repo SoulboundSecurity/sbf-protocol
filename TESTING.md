@@ -7,104 +7,100 @@ something this repository can show.
 
 ## Tests in this repository
 
-76 tests, with no test library: a failed `require` fails the test, and
+77 tests, with no test library: a failed `require` fails the test, and
 `test/Harness.sol` declares the few cheatcodes they use. Run `forge test`.
 They run on every push and pull request
 ([`.github/workflows/test.yml`](.github/workflows/test.yml)), on a pinned
 Foundry version.
 
-`test/ClaimPool.t.sol` (29)
+They test the contracts: that value moves only where it should, that each
+role can do its own work and nobody else's, that bad input is refused, and
+that a deployment comes out as asked.
+
+`test/ClaimPool.t.sol` (24)
 
 - Redemption: pays once and only once; ETH; the redemption balance is the
   ceiling and the gas fund is not part of it; never paid to the zero address
-  or to a pool; a redemption that cannot be delivered, in ETH or in a token
-  that fails quietly, leaves the hash unused and pays later.
+  or to a pool; a redemption that cannot be delivered leaves the hash unused
+  and pays later.
 - Batch: pays the good items and skips the bad ones without reverting,
-  leaving a skipped item's hash unused; a hash repeated inside a batch is
-  paid once; a batch of nothing but skipped items pays nothing and says so;
-  a batch cannot reach past the redemption balance into the gas fund;
-  bounded in size and shape.
+  leaving a skipped item's hash unused. A recipient the token refuses, or
+  one that refuses ETH, is skipped the same way and paid later. A hash
+  repeated inside a batch is paid once. A batch cannot reach past the
+  redemption balance into the gas fund. Bounded in size and shape.
 - Ordering: books are settled before a recipient's code runs, so an operator
   that re-enters while being paid, through either path, is paid once.
 - Gas fund: sent to an approved recipient; ETH; the gas fund is the ceiling
   however much the pool holds; only approved recipients are reachable; a
   pool token approved as a recipient only receives a transfer; a deployment
   with no gas fee is funded by deposit.
-- What the pool records: each settlement event comes from the pool and
-  states the recipient, token, amount and hash; a skipped item emits
-  nothing; the batch summary counts paid items only; the gas fund events
-  name the recipient and the amount; the counters follow what was paid.
-- Who may do what, with every role in the one test contract's hands: only
-  the operator redeems; only the gas manager spends or tops up; only the
-  controller administers; only the DepositPool funds the pool; the
-  controller rotates the operator.
-- Who may do what, with every role in different hands (`ClaimPoolRolesTest`):
-  each of the eleven role-gated calls is refused for every other role, for a
-  stranger and for the former holder; each role does its own work; every
-  role rotates and the old holder loses it at once; no role is ever given to
-  the zero address.
+- Settlement events: each comes from the pool and states the recipient,
+  token, amount and hash; a skipped item emits nothing; the batch summary
+  counts paid items only.
+- Who may do what, with every role in different hands: each role-gated call
+  is refused for every other role, for a stranger and for the former
+  holder; each role does its own work; the operator and the gas manager
+  rotate at once, and the controller role moves only when the nominee
+  accepts it; no role goes to the zero address; plain ETH is taken from the
+  gas manager only.
 
-`test/DepositPool.t.sol` (26)
+`test/DepositPool.t.sol` (30)
 
 - A code splits into face value, gas fee and protocol fee, in ETH and in a
-  token; an attestation works once and only for its signer.
-- What a signature must be: 65 bytes, low-s, v of 27 or 28; the mirror of a
-  valid signature, which recovers the same signer, is refused. A signature
-  covers one amount, one token, one tier and one deployment.
+  token. For any amount and any fee a controller can set (fuzzed), the
+  quote, the view and the call agree to the last unit and both pools hold
+  exactly what their books say afterwards.
+- Signatures: an attestation works once and only for its signer; 65 bytes,
+  low-s, v of 27 or 28; bound to one amount, one token, one tier and one
+  deployment; signed under the deployment's own name.
 - `maxTotal`: a fee raised between the quote and the call is refused; a
-  member who accepts the higher fee can still generate; the view agrees with
-  the call at a rounding edge.
-- For any amount and any fee a controller can set (fuzzed): the quote, the
-  view and the call agree to the last unit, one unit under the quote is
-  refused, and both pools hold exactly what their books say afterwards.
-- The gas fee as a deployment's choice: none, a custom rate, and the cap.
-  The commercial tier charges its own fee once enabled.
+  member who accepts the higher fee can still generate.
+- Fees as a deployment's choice: no gas fee, a custom rate, the cap; the
+  commercial tier once enabled; no protocol fee, in which case nothing is
+  sent to the treasury.
 - What is refused at the door: a deposit or a code of nothing; ETH through
-  the token path; an unlisted or delisted token; a code without the balance
-  to cover its fees; any code before the system is wired.
-- Withdrawal: the whole balance with no fee; still works after a token is
-  taken off the list, from an unwired pool, and when the treasury refuses
-  fees. A member that re-enters while withdrawing gets its own balance once.
-- What the pool records: a code's event states the member, token, split,
-  tier and nonce; deposit and withdrawal events state the amount.
-- Who may do what: only members deposit, generate and withdraw; only the
-  controller administers; the controller's powers are bounded; a treasury is
-  never a pool; the controller hands over and loses the role.
+  the token path; plain ETH; an unlisted or delisted token; a code without
+  the balance to cover its fees; any code before the system is wired.
+- Withdrawal: the whole balance with no fee; after a token is taken off the
+  list; from an unwired pool; when the treasury refuses fees. A member that
+  re-enters while withdrawing gets its own balance once.
+- Wiring and administration: only members deposit, generate and withdraw;
+  only the controller administers, within bounds; the treasury and the
+  ClaimPool are never each other or a pool; a relisted token is listed
+  once; the controller role moves only when the nominee accepts it, and a
+  nomination made in error is replaced.
 
-`test/SoulBoundToken.t.sol` (9)
+`test/SoulBoundToken.t.sol` (10)
 
-- Nobody joins before terms are set or with the wrong terms; one identity
-  per address, derived on chain; a member updates only their own commitment;
-  only the DepositPool advances a nonce; only the controller administers.
-- New terms gate new members and leave existing ones as they were; joining
-  records the identifier, the commitment and the terms, in storage and in
-  the event; an address that has not joined has no account; nothing is ever
-  set to the zero address or to no terms.
+- Nobody joins before terms are set or with the wrong terms; new terms gate
+  new members, and an existing member accepts them when they choose; one
+  identity per address, derived on chain and
+  namespaced by the deployment's salt; a member sets and clears only their
+  own commitment; only the DepositPool advances a nonce; only the
+  controller administers, and the role moves on acceptance; nothing is set
+  to the zero address, to no terms or to no salt.
 
-`test/SoulBoundDeployer.t.sol` (7)
+`test/SoulBoundDeployer.t.sol` (8)
 
-- A deployed system is linked and in the caller's hands, and the event names
-  exactly the tokens that were listed; a factory deploys once; a missing
-  role or missing terms stops the deployment; the one-shot deployment hands
-  control straight to the named controller.
-- The factory reports the system it deployed. The deploy script, run with
-  its environment set, builds what the environment asks for. Everything
-  deployed fits the chain's size limits, which the test environment does
-  not enforce by itself.
+- A deployed system is linked and offered to the caller, who takes it by
+  accepting; a factory deploys once; a missing role or missing terms stops
+  the deployment; the one-shot deployment offers control to the named
+  controller and to nobody else; the deployer's
+  salt namespaces its members' identifiers; everything deployed fits the
+  chain's size limits.
+- The deploy script, run with its environment set, builds what the
+  environment asks for. `Verify` refuses that system until the controller
+  has accepted its roles, accepts it afterwards, and refuses one that is
+  not it.
 
 `test/Invariants.t.sol` (5)
 
-- Random sequences of everything a deployment's parties can do: members
-  deposit, generate codes and withdraw; the operator redeems singly and in
-  batches that include an item to skip; the gas manager pays and tops up;
-  the controller changes the fees. 64 runs of 128 actions each, and a
-  revert in any action fails the run.
-- After every action: the DepositPool holds exactly what its members are
-  owed; the ClaimPool holds exactly its redemption balance plus its gas
+- One full lifecycle, start to finish.
+- Random sequences of everything the parties can do, 64 runs of 128 actions
+  each. After every action: the DepositPool holds exactly what its members
+  are owed; the ClaimPool holds exactly its redemption balance plus its gas
   fund; every unit is in a wallet, a pool, the treasury or a recipient's
-  hands; one nonce per code and one redemption per paid item.
-- One plain test drives each action once and checks that it moved funds, so
-  the invariants cannot hold over parties that did nothing.
+  hands; recipients hold exactly what was redeemed.
 
 ## The reference platform's internal suite (not published)
 
@@ -182,32 +178,28 @@ We do not publish our internal test suite but welcome community-contributed
 tests under the terms outlined in [CLA.md](CLA.md). Contributions should
 follow the conventions of the published tests: no test library (use
 `test/Harness.sol`), each refusal checked against the exact custom error,
-and happy path, revert and edge case coverage per function. A test must be
-able to fail: say in the pull request which line of source, removed, makes
-it fail.
+and happy path, revert and edge case coverage per function.
 
-## Pending — v1.0 Role Administration Revision
+## Where the internal suite is behind this source
 
-The ClaimPool controller-role revision (see
+The lists above describe the reference platform's internal suite as it was
+written for the contracts it runs on. This source has moved on since: the
+role administration revision (see
 [`audits/2026-10-11-internal-role-administration.md`](audits/2026-10-11-internal-role-administration.md))
-adds the following cases to the internal suite before the counts above are
-current again:
+and 1.1. The published tests at the top of this document are the tests for
+this source and cover every case below; the internal lists are kept as a
+description, not as a count that still holds.
 
-- Revert: non-controller calls `changeOperator`, `setGasManager`,
-  `setApprovedTarget`, `setDepositPool` (4 tests)
-- Controller rotates operator; old operator loses redemption authority,
-  new operator gains it (1 test)
-- `deploySystem` role end state: controllers on all three contracts to
-  `msg.sender`, ClaimPool operator set to the `_operator` parameter (1 test)
-
-Cases in the lists above that no longer describe the source, to be revised
-in the internal suite with the same revision:
+Cases in the internal lists that no longer describe the source:
 
 - "zero account ID" and "account ID" as stored data: the identifier is
-  derived on chain at mint and is not a parameter.
+  derived on chain at mint and is not a parameter. Its salt is set at
+  deployment.
 - USDT deposits: USDT is not a launch token.
 - ClaimPool "non-operator admin functions": administration is gated by the
-  controller.
+  controller, on all three contracts.
 - Gas fund cases: `useGasFund` is a plain transfer to an approved recipient
   and `useGasFundApprove` no longer exists.
-- Fee distribution "0.25% gas": the gas fee is set at deployment.
+- Fee distribution "0.25% gas": the gas fee is set at deployment, and so is
+  the name members sign under.
+- Batch cases: a batch also skips a payout that is refused.

@@ -11,7 +11,7 @@ contract SoulBoundTokenTest is Harness {
     Actor private bob;
 
     function setUp() public {
-        sbt = new SoulBoundToken(address(this));
+        sbt = new SoulBoundToken(address(this), SALT);
         alice = new Actor();
         bob = new Actor();
     }
@@ -43,11 +43,27 @@ contract SoulBoundTokenTest is Harness {
         require(nonceA == 0 && sbt.totalSBTs() == 2, "the starting state is wrong");
     }
 
+    /// An identifier is a public hash of the address, the deployment's
+    /// salt and the chain id, so two deployments never give one address
+    /// the same identifier.
+    function testAnIdentifierIsNamespacedByTheDeploymentsSalt() public {
+        require(
+            sbt.generateSoulboundId(address(alice)) == keccak256(abi.encodePacked(address(alice), SALT, block.chainid)),
+            "the identifier is not derived from the address, the salt and the chain id"
+        );
+        SoulBoundToken other = new SoulBoundToken(address(this), keccak256("another deployment"));
+        require(other.generateSoulboundId(address(alice)) != sbt.generateSoulboundId(address(alice)),
+            "two deployments give one address the same identifier");
+    }
+
     function testAMemberUpdatesOnlyTheirOwnCommitment() public {
         sbt.setEulaHash(EULA);
         _mint(alice, bytes32(0), EULA);
         (bool ok,) = alice.run(address(sbt), abi.encodeCall(SoulBoundToken.updateZKPCommitment, (bytes32(uint256(9)))));
         require(ok, "a member could not set their commitment");
+        (ok,) = alice.run(address(sbt), abi.encodeCall(SoulBoundToken.updateZKPCommitment, (bytes32(0))));
+        (, bytes32 cleared,,,,) = sbt.getSBTData(address(alice));
+        require(ok && cleared == bytes32(0), "a member could not clear their commitment");
         refusedFor(bob, address(sbt), abi.encodeCall(SoulBoundToken.updateZKPCommitment, (bytes32(uint256(9)))),
             SoulBoundToken.SBTNotFound.selector);
     }
@@ -63,20 +79,29 @@ contract SoulBoundTokenTest is Harness {
         refused(address(sbt), abi.encodeCall(SoulBoundToken.setDepositPool, (address(alice))), SoulBoundToken.DepositPoolAlreadySet.selector);
     }
 
-    function testOnlyTheControllerAdministers() public {
+    function testOnlyTheControllerAdministersAndTheRoleMovesOnAcceptance() public {
         bytes4 no = SoulBoundToken.UnauthorizedAccess.selector;
+        bytes memory accept = abi.encodeCall(SoulBoundToken.acceptController, ());
         refusedFor(alice, address(sbt), abi.encodeCall(SoulBoundToken.setEulaHash, (EULA)), no);
         refusedFor(alice, address(sbt), abi.encodeCall(SoulBoundToken.setDepositPool, (address(alice))), no);
         refusedFor(alice, address(sbt), abi.encodeCall(SoulBoundToken.transferController, (address(alice))), no);
+
         sbt.transferController(address(alice));
+        refusedFor(bob, address(sbt), accept, no);
+        sbt.setEulaHash(EULA);
+        require(sbt.controller() == address(this), "the role moved before it was accepted");
+
+        (bool ok,) = alice.run(address(sbt), accept);
+        require(ok && sbt.controller() == address(alice), "the nominee could not take the role");
         refused(address(sbt), abi.encodeCall(SoulBoundToken.setEulaHash, (EULA)), no);
-        (bool ok,) = alice.run(address(sbt), abi.encodeCall(SoulBoundToken.setEulaHash, (EULA)));
+        (ok,) = alice.run(address(sbt), abi.encodeCall(SoulBoundToken.setEulaHash, (keccak256("later terms"))));
         require(ok, "the new controller could not administer");
     }
 
     /// New terms gate whoever joins next. A member who joined under earlier
-    /// terms stays a member and keeps the hash they accepted.
-    function testNewTermsGateNewMembersAndLeaveExistingOnesAsTheyWere() public {
+    /// terms stays a member under the hash they accepted, until they accept
+    /// the current terms themselves.
+    function testNewTermsGateNewMembersAndExistingOnesAcceptThemWhenTheyChoose() public {
         bytes32 later = keccak256("later terms");
         sbt.setEulaHash(EULA);
         _mint(alice, bytes32(0), EULA);
@@ -88,6 +113,15 @@ contract SoulBoundTokenTest is Harness {
         (,,,, bytes32 aliceAccepted, bool aliceExists) = sbt.getSBTData(address(alice));
         (,,,, bytes32 bobAccepted,) = sbt.getSBTData(address(bob));
         require(aliceExists && aliceAccepted == EULA && bobAccepted == later, "a member's accepted terms are not the ones they joined under");
+
+        refusedFor(alice, address(sbt), abi.encodeCall(SoulBoundToken.acceptEula, (EULA)), SoulBoundToken.EulaMismatch.selector);
+        refusedFor(new Actor(), address(sbt), abi.encodeCall(SoulBoundToken.acceptEula, (later)), SoulBoundToken.SBTNotFound.selector);
+        vm.recordLogs();
+        (ok,) = alice.run(address(sbt), abi.encodeCall(SoulBoundToken.acceptEula, (later)));
+        Vm.Log memory log = logFrom(vm.getRecordedLogs(), address(sbt), keccak256("EulaAccepted(address,bytes32)"));
+        (,,,, aliceAccepted,) = sbt.getSBTData(address(alice));
+        require(ok && aliceAccepted == later, "the member's acceptance of the current terms was not recorded");
+        require(log.topics[1] == bytes32(uint256(uint160(address(alice)))) && log.topics[2] == later, "the acceptance event is wrong");
     }
 
     function testJoiningRecordsTheIdentifierTheCommitmentAndTheTerms() public {
@@ -120,10 +154,15 @@ contract SoulBoundTokenTest is Harness {
 
     function testNothingIsEverSetToNobodyOrToNoTerms() public {
         bytes4 no = SoulBoundToken.InvalidAddress.selector;
-        try new SoulBoundToken(address(0)) {
+        try new SoulBoundToken(address(0), SALT) {
             revert("a token was created with no controller");
         } catch (bytes memory why) {
             require(bytes4(why) == no, "refused for another reason");
+        }
+        try new SoulBoundToken(address(this), bytes32(0)) {
+            revert("a token was created with no salt");
+        } catch (bytes memory why) {
+            require(bytes4(why) == SoulBoundToken.InvalidSalt.selector, "refused for another reason");
         }
         refused(address(sbt), abi.encodeCall(SoulBoundToken.transferController, (address(0))), no);
         refused(address(sbt), abi.encodeCall(SoulBoundToken.setDepositPool, (address(0))), no);

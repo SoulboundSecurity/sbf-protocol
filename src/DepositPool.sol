@@ -32,10 +32,10 @@ interface IClaimPool {
  *
  *      Fee structure (on top of OTU amount):
  *        Charitable: 1.00% protocol, plus the deployment's gas fee
- *        Commercial: 2.00% protocol, plus the deployment's gas fee (disabled at launch)
+ *        Commercial: 2.00% protocol, plus the deployment's gas fee (off at deployment)
  *        The gas fee is set at deployment and fixed after; zero is allowed.
  *
- * @custom:security-contact security@soulbound.finance
+ * @custom:security-contact security@soulboundsecurity.io
  */
 contract DepositPool {
     // ─── Types ─────────────────────────────────────────────────────────
@@ -44,6 +44,8 @@ contract DepositPool {
 
     // EIP-712 domain separator components
     bytes32 private immutable DOMAIN_SEPARATOR;
+    uint256 private immutable DOMAIN_CHAIN_ID;
+    string private _domainName;                   // What a member's wallet shows as the signing domain; set at deployment
     bytes32 private constant DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
     );
@@ -63,10 +65,12 @@ contract DepositPool {
 
     ISoulBoundToken public immutable sbtContract;
     address public controller;                    // Multisig for governance
+    address public pendingController;             // Nominated by the controller; holds nothing until it accepts
 
     // Token whitelist
     mapping(address => bool) public supportedTokens;
     address[] public tokenList;
+    mapping(address => bool) private _everListed;  // Keeps a relisted token from entering tokenList twice
     address public constant ETH = address(0);     // Sentinel for native ETH
 
     // Fee configuration (basis points)
@@ -77,7 +81,7 @@ contract DepositPool {
     // Per-tier protocol fee (modifiable by controller, capped at 5%)
     uint256 public charitableFeeBps = 100;         // 1.00%
     uint256 public commercialFeeBps = 200;         // 2.00%
-    bool public commercialEnabled = false;          // Hard-disabled at launch
+    bool public commercialEnabled = false;          // Off at deployment; the controller turns it on (toggleCommercial)
 
     // ─── State ─────────────────────────────────────────────────────────
 
@@ -124,6 +128,7 @@ contract DepositPool {
     error InvalidAttestation();
     error FeeTooHigh();
     error TotalExceedsMax();
+    error InvalidDomainName();
 
     // ─── Modifiers ─────────────────────────────────────────────────────
 
@@ -156,37 +161,41 @@ contract DepositPool {
 
     /**
      * @dev Binds the SBT gate and controller at deploy and freezes the EIP-712
-     *      domain separator to this contract address and chain. Native ETH is
-     *      whitelisted unconditionally. See docs/PROTOCOL_SPEC.md section 3.
-     * @param _sbtContract SoulBoundToken address (immutable)
-     * @param _controller Controller address (multisig custody expected)
-     */
-    /**
+     *      domain separator to this deployment's name, this contract address
+     *      and this chain. Native ETH is whitelisted unconditionally. See
+     *      docs/PROTOCOL_SPEC.md sections 3 and 4.
      * @param _sbtContract The identity token that gates deposits
-     * @param _controller Initial controller
+     * @param _controller Initial controller (multisig custody expected)
      * @param _gasFeeBps The gas fee for this deployment, in basis points of
      *        each code's face value. Chosen once, for the chain and the
      *        operating model, and fixed from then on. Zero is allowed: a
      *        deployment that takes no gas fee funds its gas fund directly
      *        (ClaimPool.depositGasFundETH). Capped at MAX_GAS_FEE_BPS.
+     * @param _name The EIP-712 domain name: what a member's wallet shows as
+     *        the party asking for the signature. Each deployment sets its
+     *        own, and it is fixed from then on. Empty is refused.
      */
-    constructor(address _sbtContract, address _controller, uint256 _gasFeeBps)
+    constructor(address _sbtContract, address _controller, uint256 _gasFeeBps, string memory _name)
         validAddress(_sbtContract)
         validAddress(_controller)
     {
         if (_gasFeeBps > MAX_GAS_FEE_BPS) revert FeeTooHigh();
+        if (bytes(_name).length == 0) revert InvalidDomainName();
         sbtContract = ISoulBoundToken(_sbtContract);
         controller = _controller;
         GAS_FEE_BPS = _gasFeeBps;
 
         // Native ETH always supported
         supportedTokens[ETH] = true;
+        _everListed[ETH] = true;
         tokenList.push(ETH);
 
-        // EIP-712 domain separator (immutable, bound to this contract + chain)
+        // EIP-712 domain separator (immutable, bound to this deployment's name, this contract + chain)
+        _domainName = _name;
+        DOMAIN_CHAIN_ID = block.chainid;
         DOMAIN_SEPARATOR = keccak256(abi.encode(
             DOMAIN_TYPEHASH,
-            keccak256("SoulBound Finance"),
+            keccak256(bytes(_name)),
             keccak256("1"),
             block.chainid,
             address(this)
@@ -203,7 +212,10 @@ contract DepositPool {
     function addToken(address token) external onlyController validAddress(token) {
         if (supportedTokens[token]) return;
         supportedTokens[token] = true;
-        tokenList.push(token);
+        if (!_everListed[token]) {
+            _everListed[token] = true;
+            tokenList.push(token);
+        }
         emit TokenAdded(token);
     }
 
@@ -215,6 +227,7 @@ contract DepositPool {
      */
     function removeToken(address token) external onlyController {
         if (token == ETH) revert InvalidAddress();
+        if (!supportedTokens[token]) return;
         supportedTokens[token] = false;
         emit TokenRemoved(token);
     }
@@ -321,9 +334,11 @@ contract DepositPool {
      *      amount + gas fee to ClaimPool with accounting via receiveFundsETH.
      */
     function _distributeETH(uint256 otuAmount, uint256 protocolFee, uint256 gasFee) internal {
-        // 1. Protocol fee → treasury
-        (bool s1,) = protocolTreasury.call{value: protocolFee}("");
-        if (!s1) revert TransferFailed();
+        // 1. Protocol fee → treasury (nothing is sent when the fee is zero)
+        if (protocolFee > 0) {
+            (bool s1,) = protocolTreasury.call{value: protocolFee}("");
+            if (!s1) revert TransferFailed();
+        }
 
         // 2. OTU + gas → ClaimPool (explicit function call with accounting)
         IClaimPool(claimPool).receiveFundsETH{value: otuAmount + gasFee}(otuAmount, gasFee);
@@ -334,9 +349,11 @@ contract DepositPool {
      *      transfer to ClaimPool, then the receiveFunds accounting call.
      */
     function _distributeERC20(address token, uint256 otuAmount, uint256 protocolFee, uint256 gasFee) internal {
-        // 1. Protocol fee → treasury
-        bool s1 = IERC20(token).transfer(protocolTreasury, protocolFee);
-        if (!s1) revert TransferFailed();
+        // 1. Protocol fee → treasury (nothing is sent when the fee is zero)
+        if (protocolFee > 0) {
+            bool s1 = IERC20(token).transfer(protocolTreasury, protocolFee);
+            if (!s1) revert TransferFailed();
+        }
 
         // 2. Tokens → ClaimPool, then accounting call
         uint256 claimAmount = otuAmount + gasFee;
@@ -425,6 +442,8 @@ contract DepositPool {
      */
     function setClaimPool(address _claimPool) external onlyController validAddress(_claimPool) {
         if (claimPool != address(0)) revert AlreadyConfigured();
+        // The same rule as setProtocolTreasury, whichever of the two is set first
+        if (_claimPool == address(this) || _claimPool == protocolTreasury) revert InvalidAddress();
         claimPool = _claimPool;
         emit ClaimPoolSet(_claimPool);
     }
@@ -462,14 +481,27 @@ contract DepositPool {
     }
 
     /**
-     * @notice Transfer the controller role
+     * @notice Nominate a new controller. The role moves when the nominee
+     *         calls acceptController, and not before; a later nomination
+     *         replaces an earlier one.
      * @dev Multisig custody expected; see docs/PROTOCOL_SPEC.md section 7.
      * @param _newController New controller address
      */
     function transferController(address _newController) external onlyController validAddress(_newController) {
+        pendingController = _newController;
+    }
+
+    /**
+     * @notice Take the controller role, as the address the controller nominated
+     * @dev The handover is complete only here, so a role can never pass to an
+     *      address that cannot act.
+     */
+    function acceptController() external {
+        if (msg.sender != pendingController) revert UnauthorizedAccess();
         address old = controller;
-        controller = _newController;
-        emit ControllerTransferred(old, _newController);
+        controller = msg.sender;
+        pendingController = address(0);
+        emit ControllerTransferred(old, msg.sender);
     }
 
     // ─── Emergency ─────────────────────────────────────────────────────
@@ -602,15 +634,26 @@ contract DepositPool {
     }
 
     /**
+     * @notice The EIP-712 domain a member signs under, as EIP-5267 defines it
+     * @dev The name is this deployment's own. The chain id is the one the
+     *      separator was fixed to at construction.
+     */
+    function eip712Domain() external view returns (
+        bytes1 fields,
+        string memory name,
+        string memory version,
+        uint256 chainId,
+        address verifyingContract,
+        bytes32 salt,
+        uint256[] memory extensions
+    ) {
+        return (hex"0f", _domainName, "1", DOMAIN_CHAIN_ID, address(this), bytes32(0), new uint256[](0));
+    }
+
+    /**
      * @notice Get attestation type hash for frontend signature construction
      */
     function getAttestationTypehash() external pure returns (bytes32) {
         return ATTESTATION_TYPEHASH;
     }
-
-    /**
-     * @dev Accepts ETH for depositETH. Direct sends without calling depositETH
-     *      are not credited to any balance.
-     */
-    receive() external payable {}
 }

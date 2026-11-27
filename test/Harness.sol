@@ -104,6 +104,8 @@ abstract contract Harness {
     Vm internal constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
     address internal constant ETH = address(0);
     bytes32 internal constant EULA = keccak256("terms");
+    string internal constant DOMAIN = "Test Deployment";
+    bytes32 internal constant SALT = keccak256("a deployment's salt");
     string internal constant CHARITABLE_PURPOSE =
         "I attest this transfer is for charitable, donation, or personal gift purposes";
     string internal constant COMMERCIAL_PURPOSE = "I attest this transfer is for commercial or business purposes";
@@ -120,6 +122,13 @@ abstract contract Harness {
         (bool ok, bytes4 reason) = who.run(to, data);
         require(!ok, "the call went through for someone it should refuse");
         require(reason == why, "refused, but not for the expected reason");
+    }
+
+    /// This contract was nominated controller of a system; take the three roles.
+    function takeControl(address sbt, address depositPool, address claimPool) internal {
+        SoulBoundToken(sbt).acceptController();
+        DepositPool(depositPool).acceptController();
+        ClaimPool(payable(claimPool)).acceptController();
     }
 
     /// A member's signed purpose attestation for one code.

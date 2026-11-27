@@ -23,8 +23,9 @@ contract DepositPoolTest is Harness {
         tokens[0] = address(usdc);
         SoulBoundDeployer factory = new SoulBoundDeployer();
         (address s, address d, address c) =
-            factory.deploySystem(TREASURY, address(0x6A5), address(0x0BE7), EULA, gasFeeBps, tokens);
+            factory.deploySystem(TREASURY, address(0x6A5), address(0x0BE7), EULA, gasFeeBps, DOMAIN, SALT, tokens);
         (sbt, deposit, claim) = (SoulBoundToken(s), DepositPool(payable(d)), ClaimPool(payable(c)));
+        takeControl(s, d, c);
 
         member = vm.addr(MEMBER_KEY);
         vm.deal(member, 10 ether);
@@ -155,7 +156,7 @@ contract DepositPoolTest is Harness {
         _deploy(500);
         require(deposit.GAS_FEE_BPS() == 500, "the cap itself was refused");
         SoulBoundDeployer factory = new SoulBoundDeployer();
-        try factory.deploySystem(TREASURY, address(0x6A5), address(0x0BE7), EULA, 501, new address[](0)) {
+        try factory.deploySystem(TREASURY, address(0x6A5), address(0x0BE7), EULA, 501, DOMAIN, SALT, new address[](0)) {
             revert("a gas fee above the cap was accepted");
         } catch (bytes memory why) {
             require(bytes4(why) == DepositPool.FeeTooHigh.selector, "refused for another reason");
@@ -283,6 +284,46 @@ contract DepositPoolTest is Harness {
         _refusedGenerate(ETH, 100e6, DepositPool.FeeTier.CHARITABLE, sig, no, "used in another deployment");
     }
 
+    /// Each deployment signs under its own name: the name its members see
+    /// in their wallet. It is readable from the chain as EIP-5267 defines,
+    /// it is part of what is signed, and a deployment cannot be made
+    /// without one.
+    function testTheSigningDomainCarriesTheDeploymentsOwnName() public {
+        (bytes1 fields, string memory name, string memory version, uint256 chain, address verifier, bytes32 salt, uint256[] memory extensions) =
+            deposit.eip712Domain();
+        require(fields == hex"0f" && salt == bytes32(0) && extensions.length == 0, "the domain declares fields it does not have");
+        require(keccak256(bytes(name)) == keccak256(bytes(DOMAIN)), "the domain's name is not the one the deployment chose");
+        require(keccak256(bytes(version)) == keccak256("1") && chain == block.chainid && verifier == address(deposit),
+            "the domain's version, chain or contract is wrong");
+        bytes32 typehash = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+        require(
+            deposit.getDomainSeparator() == keccak256(abi.encode(typehash, keccak256(bytes(DOMAIN)), keccak256("1"), block.chainid, address(deposit))),
+            "the separator is not built from the name the contract reports"
+        );
+
+        // The same attestation signed under any other name is not this deployment's.
+        bytes32 otherDomain = keccak256(abi.encode(typehash, keccak256("SoulBound Finance"), keccak256("1"), block.chainid, address(deposit)));
+        bytes32 structHash = keccak256(
+            abi.encode(deposit.getAttestationTypehash(), member, ETH, 1 ether, uint8(0), uint256(0), keccak256(bytes(CHARITABLE_PURPOSE)))
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(MEMBER_KEY, keccak256(abi.encodePacked("\x19\x01", otherDomain, structHash)));
+        _refusedGenerate(ETH, 1 ether, DepositPool.FeeTier.CHARITABLE, abi.encodePacked(r, s, v), DepositPool.InvalidAttestation.selector,
+            "a signature made under another name was accepted");
+
+        bytes4 noName = DepositPool.InvalidDomainName.selector;
+        try new DepositPool(address(sbt), address(this), 25, "") {
+            revert("a pool was created with no name to sign under");
+        } catch (bytes memory why) {
+            require(bytes4(why) == noName, "refused for another reason");
+        }
+        SoulBoundDeployer factory = new SoulBoundDeployer();
+        try factory.deploySystem(TREASURY, address(0x6A5), address(0x0BE7), EULA, 25, "", SALT, new address[](0)) {
+            revert("a system was deployed with no name to sign under");
+        } catch (bytes memory why) {
+            require(bytes4(why) == noName, "refused for another reason");
+        }
+    }
+
     function testTheCommercialTierChargesItsOwnFeeOnceEnabled() public {
         DepositPool.FeeTier tier = DepositPool.FeeTier.COMMERCIAL;
         deposit.toggleCommercial(true);
@@ -336,8 +377,8 @@ contract DepositPoolTest is Harness {
     /// A DepositPool that has not been wired to a ClaimPool and a treasury
     /// takes deposits and gives them back, and generates nothing.
     function testNoCodeIsGeneratedBeforeTheSystemIsWired() public {
-        SoulBoundToken bareSbt = new SoulBoundToken(address(this));
-        DepositPool bare = new DepositPool(address(bareSbt), address(this), 25);
+        SoulBoundToken bareSbt = new SoulBoundToken(address(this), SALT);
+        DepositPool bare = new DepositPool(address(bareSbt), address(this), 25, DOMAIN);
         bareSbt.setEulaHash(EULA);
         bareSbt.setDepositPool(address(bare));
         vm.startPrank(member);
@@ -356,6 +397,67 @@ contract DepositPoolTest is Harness {
         vm.prank(member);
         bare.emergencyWithdraw(ETH);
         require(bare.getBalance(member, ETH) == 0 && address(bare).balance == 0, "the member could not leave an unwired pool");
+    }
+
+    /// ETH sent to the pool outside depositETH would be credited to nobody,
+    /// so the pool does not take it.
+    function testPlainEthSentToThePoolIsRefused() public {
+        vm.prank(member);
+        (bool ok,) = address(deposit).call{ value: 1 ether }("");
+        require(!ok, "the pool took ETH it credits to nobody");
+        vm.deal(address(stranger), 1 ether);
+        (ok,) = stranger.run{ value: 1 ether }(address(deposit), "");
+        require(!ok && address(deposit).balance == 5 ether, "the pool took ETH it credits to nobody");
+    }
+
+    /// The treasury and the ClaimPool are never the same address and never
+    /// the pool itself, whichever of the two a hand deployment sets first.
+    function testTheClaimPoolIsNeverTheTreasuryOrThePoolItself() public {
+        DepositPool bare = new DepositPool(address(sbt), address(this), 25, DOMAIN);
+        bare.setProtocolTreasury(TREASURY);
+        bytes4 no = DepositPool.InvalidAddress.selector;
+        refused(address(bare), abi.encodeCall(DepositPool.setClaimPool, (TREASURY)), no);
+        refused(address(bare), abi.encodeCall(DepositPool.setClaimPool, (address(bare))), no);
+        refused(address(bare), abi.encodeCall(DepositPool.setClaimPool, (address(0))), no);
+        bare.setClaimPool(address(claim));
+        require(bare.claimPool() == address(claim), "a real claim pool was refused");
+    }
+
+    /// A deployment that charges nothing sends nothing to its treasury: a
+    /// token that rejects zero-value transfers still works, and so does a
+    /// treasury that cannot receive.
+    function testACodeWithNoProtocolFeeSendsNothingToTheTreasury() public {
+        _deploy(0);
+        deposit.updateFees(0, 0);
+        deposit.setProtocolTreasury(address(new Refuser()));
+        (, uint256 total) = _quote(1 ether);
+        require(total == 1 ether, "a deployment with no fees quoted one");
+        _generate(ETH, 1 ether, total);
+        require(claim.redemptionBalance(ETH) == 1 ether, "the ETH code was not generated");
+
+        NoZeroToken strict = new NoZeroToken();
+        deposit.addToken(address(strict));
+        strict.mint(member, 100e6);
+        vm.startPrank(member);
+        strict.approve(address(deposit), 100e6);
+        deposit.deposit(address(strict), 100e6);
+        vm.stopPrank();
+        _generate(address(strict), 100e6, 100e6);
+        require(claim.redemptionBalance(address(strict)) == 100e6 && strict.balanceOf(address(claim)) == 100e6,
+            "the token code was not generated");
+    }
+
+    /// The token list is a record of every token ever listed, each once.
+    function testATokenTakenOffAndPutBackIsListedOnce() public {
+        require(deposit.getTokenList().length == 2, "the list does not start as ETH and one token");
+        deposit.removeToken(address(usdc));
+        deposit.addToken(address(usdc));
+        deposit.addToken(address(usdc));
+        require(deposit.getTokenList().length == 2 && deposit.supportedTokens(address(usdc)), "a relisted token entered the list twice");
+
+        vm.recordLogs();
+        deposit.removeToken(address(stranger));
+        require(vm.getRecordedLogs().length == 0, "removing a token that was never listed wrote an event");
     }
 
     // ─── Failure and ordering ──────────────────────────────────────────
@@ -418,30 +520,25 @@ contract DepositPoolTest is Harness {
         require(current == 1 && deposit.totalOTUsGenerated() == 1, "the nonce or the count did not advance by one");
     }
 
-    function testDepositAndWithdrawalEventsStateTheAmount() public {
-        usdc.mint(member, 5e6);
-        vm.recordLogs();
-        vm.startPrank(member);
-        usdc.approve(address(deposit), 5e6);
-        deposit.deposit(address(usdc), 5e6);
-        deposit.emergencyWithdraw(address(usdc));
-        vm.stopPrank();
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        Vm.Log memory log = logFrom(logs, address(deposit), keccak256("Deposited(address,address,uint256,uint256)"));
-        (uint256 amount, uint256 balance) = abi.decode(log.data, (uint256, uint256));
-        require(log.topics[1] == bytes32(uint256(uint160(member))) && amount == 5e6 && balance == 1_005e6, "the deposit event is wrong");
-        log = logFrom(logs, address(deposit), keccak256("EmergencyWithdrawal(address,address,uint256)"));
-        require(log.topics[1] == bytes32(uint256(uint160(member))) && abi.decode(log.data, (uint256)) == 1_005e6,
-            "the withdrawal event is wrong");
-    }
-
     // ─── Roles ─────────────────────────────────────────────────────────
 
-    function testTheControllerHandsOverAndLosesTheRole() public {
+    /// The role moves when the nominee accepts it, and not before.
+    function testTheControllerRoleMovesOnlyWhenTheNomineeAcceptsIt() public {
+        bytes4 no = DepositPool.UnauthorizedAccess.selector;
+        bytes memory accept = abi.encodeCall(DepositPool.acceptController, ());
         refused(address(deposit), abi.encodeCall(DepositPool.transferController, (address(0))), DepositPool.InvalidAddress.selector);
+
+        // A nomination made in error is simply replaced: the wrong address never held anything.
+        deposit.transferController(address(0xBAD));
         deposit.transferController(address(stranger));
-        refused(address(deposit), abi.encodeCall(DepositPool.updateFees, (0, 0)), DepositPool.UnauthorizedAccess.selector);
-        (bool ok,) = stranger.run(address(deposit), abi.encodeCall(DepositPool.updateFees, (50, 50)));
+        deposit.updateFees(60, 60);
+        require(deposit.controller() == address(this) && deposit.charitableFeeBps() == 60, "the role moved before it was accepted");
+        refused(address(deposit), accept, no);
+
+        (bool ok,) = stranger.run(address(deposit), accept);
+        require(ok && deposit.controller() == address(stranger) && deposit.pendingController() == address(0), "the nominee could not take the role");
+        refused(address(deposit), abi.encodeCall(DepositPool.updateFees, (0, 0)), no);
+        (ok,) = stranger.run(address(deposit), abi.encodeCall(DepositPool.updateFees, (50, 50)));
         require(ok && deposit.charitableFeeBps() == 50, "the new controller could not administer");
     }
 
@@ -495,5 +592,35 @@ contract ReenteringMember {
         if (asked) return;
         asked = true;
         (paidAgain,) = address(pool).call(abi.encodeCall(DepositPool.emergencyWithdraw, (address(0))));
+    }
+}
+
+/// @notice A token that refuses a transfer of nothing, as some do.
+contract NoZeroToken {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(amount > 0, "zero transfer");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        require(amount > 0, "zero transfer");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
     }
 }

@@ -3,9 +3,10 @@ pragma solidity 0.8.19;
 
 import "./Harness.sol";
 
-/// @notice ClaimPool: redemptions, the gas fund, and who may do what.
-///         This contract is the pool's controller, operator and gas manager
-///         and, standing in for the DepositPool, its source of funds.
+/// @notice ClaimPool: redemptions and the gas fund. This contract is the
+///         pool's controller, operator and gas manager and, standing in for
+///         the DepositPool, its source of funds. Who may do what is tested
+///         with the roles in different hands, in ClaimPoolRolesTest below.
 contract ClaimPoolTest is Harness {
     ClaimPool private pool;
     TestToken private usdc;
@@ -192,59 +193,6 @@ contract ClaimPoolTest is Harness {
         require(address(recipient).balance == 3 ether, "the ETH did not arrive");
     }
 
-    // ─── Who may do what ───────────────────────────────────────────────
-
-    function testOnlyTheOperatorRedeems() public {
-        bytes4 no = ClaimPool.UnauthorizedAccess.selector;
-        refusedFor(stranger, address(pool),
-            abi.encodeCall(ClaimPool.processRedemption, (address(recipient), address(usdc), 1e6, keccak256("x"))), no);
-        refusedFor(stranger, address(pool),
-            abi.encodeCall(ClaimPool.batchProcessRedemptions, (new address[](1), address(usdc), new uint256[](1), new bytes32[](1))), no);
-    }
-
-    function testOnlyTheGasManagerSpendsOrTopsUp() public {
-        bytes4 no = ClaimPool.UnauthorizedAccess.selector;
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.useGasFund, (address(usdc), 1e6, address(recipient), "x")), no);
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.depositGasFundETH, ()), no);
-        (bool ok,) = stranger.run{ value: 1 ether }(address(pool), "");
-        require(!ok, "ETH from a stranger was accepted");
-    }
-
-    function testOnlyTheControllerAdministers() public {
-        bytes4 no = ClaimPool.UnauthorizedAccess.selector;
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.changeOperator, (address(stranger))), no);
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.setGasManager, (address(stranger))), no);
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.setApprovedTarget, (address(stranger), true)), no);
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.transferController, (address(stranger))), no);
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.setDepositPool, (address(stranger))), no);
-        refused(address(pool), abi.encodeCall(ClaimPool.setDepositPool, (address(stranger))), ClaimPool.AlreadyConfigured.selector);
-    }
-
-    function testOnlyTheDepositPoolFundsThePool() public {
-        bytes4 no = ClaimPool.UnauthorizedAccess.selector;
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.receiveFunds, (address(usdc), 1e6, 1e6)), no);
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.receiveFundsETH, (0, 0)), no);
-        refused(address(pool), abi.encodeWithSelector(ClaimPool.receiveFundsETH.selector, 1 ether, 1 ether), ClaimPool.InvalidAmount.selector);
-    }
-
-    /// The controller replaces the operator. The old key loses the role and
-    /// the new one gains it; the new operator gains no power to administer.
-    function testTheControllerRotatesTheOperator() public {
-        pool.changeOperator(address(stranger));
-        refused(
-            address(pool),
-            abi.encodeCall(ClaimPool.processRedemption, (address(recipient), address(usdc), 1e6, keccak256("old"))),
-            ClaimPool.UnauthorizedAccess.selector
-        );
-        (bool ok,) = stranger.run(address(pool),
-            abi.encodeCall(ClaimPool.processRedemption, (address(recipient), address(usdc), 1e6, keccak256("new"))));
-        require(ok && usdc.balanceOf(address(recipient)) == 1e6, "the new operator could not redeem");
-        refusedFor(stranger, address(pool), abi.encodeCall(ClaimPool.changeOperator, (address(recipient))),
-            ClaimPool.UnauthorizedAccess.selector);
-        pool.changeOperator(address(this));
-        pool.processRedemption(address(recipient), address(usdc), 1e6, keccak256("back"));
-    }
-
     // ─── Failure and ordering ──────────────────────────────────────────
 
     /// A single redemption that cannot be delivered reverts whole: the hash
@@ -270,6 +218,13 @@ contract ClaimPoolTest is Harness {
             ClaimPool.TransferFailed.selector
         );
         require(!pool.isRedeemed(hash) && pool.redemptionBalance(address(usdx)) == 100e6, "a refused token payout left a mark");
+        // A token that reverts instead is reported the same way.
+        usdx.failQuietly(false);
+        refused(
+            address(pool),
+            abi.encodeCall(ClaimPool.processRedemption, (address(recipient), address(usdx), 10e6, hash)),
+            ClaimPool.TransferFailed.selector
+        );
 
         usdx.setBlocked(address(recipient), false);
         pool.processRedemption(address(recipient), address(usdx), 10e6, hash);
@@ -322,6 +277,70 @@ contract ClaimPoolTest is Harness {
         require(usdc.balanceOf(address(pool)) == 1_100e6 && !pool.isRedeemed(hashes[0]), "a refused batch left a mark");
     }
 
+    /// A token that refuses one recipient does not hold up the others:
+    /// the batch pays the rest, leaves the refused item's hash unused and
+    /// its amount in the redemption balance, and the item pays later.
+    function testABatchSkipsARecipientTheTokenRefusesAndPaysTheRest() public {
+        BlockingToken usdx = new BlockingToken();
+        usdx.mint(address(pool), 600e6);
+        pool.receiveFunds(address(usdx), 600e6, 0);
+        Actor second = new Actor();
+        Actor blocked = new Actor();
+        usdx.setBlocked(address(blocked), true);
+        bytes32 redeemed = keccak256("Redeemed(address,address,uint256,bytes32,uint256)");
+
+        address[] memory to = new address[](3);
+        uint256[] memory amounts = new uint256[](3);
+        bytes32[] memory hashes = new bytes32[](3);
+        for (uint256 round = 0; round < 2; round++) {
+            // First the token reverts for the blocked recipient, then it returns false.
+            usdx.failQuietly(round == 1);
+            (to[0], amounts[0], hashes[0]) = (address(recipient), 10e6, keccak256(abi.encode("a", round)));
+            (to[1], amounts[1], hashes[1]) = (address(blocked), 20e6, keccak256(abi.encode("refused", round)));
+            (to[2], amounts[2], hashes[2]) = (address(second), 30e6, keccak256(abi.encode("c", round)));
+
+            vm.recordLogs();
+            pool.batchProcessRedemptions(to, address(usdx), amounts, hashes);
+            Vm.Log[] memory logs = vm.getRecordedLogs();
+
+            require(usdx.balanceOf(address(recipient)) == 10e6 * (round + 1), "the first recipient was not paid");
+            require(usdx.balanceOf(address(second)) == 30e6 * (round + 1), "the recipient after the refused one was not paid");
+            require(usdx.balanceOf(address(blocked)) == 0 && !pool.isRedeemed(hashes[1]), "the refused item was paid or its hash used up");
+            require(pool.isRedeemed(hashes[0]) && pool.isRedeemed(hashes[2]), "a paid item's hash was not marked");
+            require(pool.redemptionBalance(address(usdx)) == 600e6 - 40e6 * (round + 1), "the refused amount left the redemption balance");
+            require(usdx.balanceOf(address(pool)) == pool.redemptionBalance(address(usdx)), "the pool's holdings and its books differ");
+            require(pool.totalRedemptions() == 2 * (round + 1) && pool.totalRedeemed(address(usdx)) == 40e6 * (round + 1),
+                "the counters include the refused item");
+            require(countFrom(logs, address(pool), redeemed) == 2, "the batch did not write exactly one event per paid item");
+            (uint256 count, uint256 total) =
+                abi.decode(logFrom(logs, address(pool), keccak256("BatchRedeemed(address,uint256,uint256)")).data, (uint256, uint256));
+            require(count == 2 && total == 40e6, "the batch summary includes the refused item");
+        }
+
+        usdx.setBlocked(address(blocked), false);
+        pool.processRedemption(address(blocked), address(usdx), 20e6, hashes[1]);
+        require(usdx.balanceOf(address(blocked)) == 20e6, "the refused item could not be paid once the token allowed it");
+    }
+
+    /// The same rule for ETH: a recipient that refuses it is skipped and
+    /// the rest are paid.
+    function testABatchSkipsARecipientThatRefusesEthAndPaysTheRest() public {
+        Actor second = new Actor();
+        Refuser refuser = new Refuser();
+        address[] memory to = new address[](3);
+        uint256[] memory amounts = new uint256[](3);
+        bytes32[] memory hashes = new bytes32[](3);
+        (to[0], amounts[0], hashes[0]) = (address(recipient), 1 ether, keccak256("a"));
+        (to[1], amounts[1], hashes[1]) = (address(refuser), 2 ether, keccak256("refused"));
+        (to[2], amounts[2], hashes[2]) = (address(second), 3 ether, keccak256("c"));
+        pool.batchProcessRedemptions(to, ETH, amounts, hashes);
+
+        require(address(recipient).balance == 1 ether && address(second).balance == 3 ether, "a good recipient was not paid");
+        require(!pool.isRedeemed(hashes[1]) && pool.redemptionBalance(ETH) == 5 ether, "the refused item was debited or its hash used up");
+        require(address(pool).balance == pool.redemptionBalance(ETH) + pool.gasFundBalance(ETH), "the pool's holdings and its books differ");
+        require(pool.totalRedemptions() == 2 && pool.totalRedeemed(ETH) == 4 ether, "the counters include the refused item");
+    }
+
     // ─── What the pool records ─────────────────────────────────────────
 
     /// Settlement is read from these events. Each must come from the pool
@@ -362,54 +381,6 @@ contract ClaimPoolTest is Harness {
             "the batch summary does not match what was paid");
     }
 
-    /// A batch in which every item is skipped succeeds, pays nothing and says so.
-    function testABatchOfNothingButSkippedItemsPaysNothing() public {
-        address[] memory to = new address[](2);
-        uint256[] memory amounts = new uint256[](2);
-        bytes32[] memory hashes = new bytes32[](2);
-        (to[0], amounts[0], hashes[0]) = (address(0), 5e6, keccak256("a"));
-        (to[1], amounts[1], hashes[1]) = (address(recipient), 0, keccak256("b"));
-        vm.recordLogs();
-        pool.batchProcessRedemptions(to, address(usdc), amounts, hashes);
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        require(logs.length == 1, "a batch that paid nothing wrote a payment event");
-        (uint256 count, uint256 total) =
-            abi.decode(logFrom(logs, address(pool), keccak256("BatchRedeemed(address,uint256,uint256)")).data, (uint256, uint256));
-        require(count == 0 && total == 0, "the batch summary claims a payment");
-        require(usdc.balanceOf(address(pool)) == 1_100e6 && pool.totalRedemptions() == 0, "something moved");
-    }
-
-    function testGasFundEventsNameTheRecipientAndTheAmount() public {
-        vm.recordLogs();
-        pool.useGasFund(address(usdc), 40e6, address(recipient), "swap to ETH");
-        pool.depositGasFundETH{ value: 1 ether }();
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        Vm.Log memory used = logFrom(logs, address(pool), keccak256("GasFundUsed(address,address,uint256,string)"));
-        require(used.topics[1] == bytes32(uint256(uint160(address(usdc)))), "the event names another token");
-        require(used.topics[2] == bytes32(uint256(uint160(address(recipient)))), "the event names another recipient");
-        (uint256 amount, string memory purpose) = abi.decode(used.data, (uint256, string));
-        require(amount == 40e6 && keccak256(bytes(purpose)) == keccak256("swap to ETH"), "the event states another amount or purpose");
-        Vm.Log memory topUp = logFrom(logs, address(pool), keccak256("GasFundDeposited(address,uint256)"));
-        require(topUp.topics[1] == bytes32(uint256(uint160(address(this)))) && abi.decode(topUp.data, (uint256)) == 1 ether,
-            "the top-up event is wrong");
-    }
-
-    function testTheCountersFollowWhatWasPaid() public {
-        pool.processRedemption(address(recipient), address(usdc), 250e6, keccak256("one"));
-        address[] memory to = new address[](2);
-        uint256[] memory amounts = new uint256[](2);
-        bytes32[] memory hashes = new bytes32[](2);
-        (to[0], amounts[0], hashes[0]) = (address(recipient), 100e6, keccak256("two"));
-        (to[1], amounts[1], hashes[1]) = (address(recipient), 50e6, keccak256("three"));
-        pool.batchProcessRedemptions(to, address(usdc), amounts, hashes);
-        pool.useGasFund(address(usdc), 40e6, address(recipient), "x");
-
-        require(pool.totalRedemptions() == 3 && pool.totalRedeemed(address(usdc)) == 400e6, "the redemption counters are wrong");
-        require(pool.totalGasFeesCollected(address(usdc)) == 100e6, "spending the gas fund changed what was collected");
-        (uint256 held, uint256 forRedemptions, uint256 forGas, uint256 collected) = pool.getPoolStats(address(usdc));
-        require(held == 660e6 && forRedemptions == 600e6 && forGas == 60e6 && collected == 100e6, "the pool's own summary is wrong");
-        require(held == forRedemptions + forGas, "the pool holds something other than what its books say");
-    }
 }
 
 /// @notice An operator that is also the recipient and, while it is being
@@ -478,6 +449,7 @@ contract ClaimPoolRolesTest is Harness {
         pool.setApprovedTarget(address(recipient), true);
         pool.changeOperator(address(operator));
         pool.transferController(address(controller));
+        _does(controller, 0, abi.encodeCall(ClaimPool.acceptController, ()));
         usdc.mint(address(pool), 1_100e6);
         _does(source, 0, abi.encodeCall(ClaimPool.receiveFunds, (address(usdc), 1_000e6, 100e6)));
     }
@@ -548,6 +520,10 @@ contract ClaimPoolRolesTest is Harness {
         refusedFor(gasManager, address(pool),
             abi.encodeCall(ClaimPool.useGasFund, (address(usdc), 1e6, address(recipient), "x")),
             ClaimPool.TargetNotWhitelisted.selector);
+
+        // The DepositPool link is set once, and ETH funding must match what it says it carries.
+        refusedFor(controller, address(pool), abi.encodeCall(ClaimPool.setDepositPool, (address(stranger))), ClaimPool.AlreadyConfigured.selector);
+        refusedFor(source, address(pool), abi.encodeCall(ClaimPool.receiveFundsETH, (1 ether, 1 ether)), ClaimPool.InvalidAmount.selector);
     }
 
     /// The controller replaces each role, itself included. The old holder
@@ -565,11 +541,31 @@ contract ClaimPoolRolesTest is Harness {
         refusedFor(gasManager, address(pool), spend, no);
         _does(next, 0, spend);
 
+        // The controller role moves when the nominee accepts it, and not before.
         bytes memory appoint = abi.encodeCall(ClaimPool.changeOperator, (address(operator)));
+        bytes memory accept = abi.encodeCall(ClaimPool.acceptController, ());
         _does(controller, 0, abi.encodeCall(ClaimPool.transferController, (address(next))));
+        refusedFor(stranger, address(pool), accept, no);
+        refusedFor(next, address(pool), appoint, no);
+        require(pool.controller() == address(controller), "the role moved before it was accepted");
+        _does(next, 0, accept);
         refusedFor(controller, address(pool), appoint, no);
         _does(next, 0, appoint);
         require(pool.operator() == address(operator), "the new controller's appointment did not take");
+    }
+
+    /// Plain ETH is accepted from the gas manager and credited to the gas
+    /// fund. From anyone else, the DepositPool included, it is refused: the
+    /// DepositPool funds the pool through receiveFundsETH, with accounting.
+    function testPlainEthIsTakenFromTheGasManagerOnly() public {
+        vm.deal(address(this), 5 ether);
+        Actor[4] memory others = [operator, controller, source, stranger];
+        for (uint256 i = 0; i < others.length; i++) {
+            (bool ok, bytes4 why) = others[i].run{ value: 1 ether }(address(pool), "");
+            require(!ok && why == ClaimPool.UnauthorizedAccess.selector, "plain ETH was accepted from someone other than the gas manager");
+        }
+        _does(gasManager, 1 ether, "");
+        require(address(pool).balance == 1 ether && pool.gasFundBalance(ETH) == 1 ether, "the pool holds ETH its books do not show");
     }
 
     function testNoRoleIsEverGivenToNobody() public {

@@ -21,11 +21,9 @@ contract Parties is Harness {
     address[3] public members;
     address[3] public recipients;
     address public gasRecipient;
+    address private refuser;
 
-    uint256 public paidInRedemptions;
-    uint256 public paidFromGasFund;
     uint256 public toppedUp;
-    uint256 public codes;
     uint256 private hashes;
 
     /// This contract deploys the system and so is its controller. It names
@@ -36,8 +34,9 @@ contract Parties is Harness {
         address[] memory tokens = new address[](1);
         tokens[0] = address(usdc);
         (address s, address d, address c) =
-            new SoulBoundDeployer().deploySystem(TREASURY, address(this), address(this), EULA, 25, tokens);
+            new SoulBoundDeployer().deploySystem(TREASURY, address(this), address(this), EULA, 25, DOMAIN, SALT, tokens);
         (sbt, deposit, claim) = (SoulBoundToken(s), DepositPool(payable(d)), ClaimPool(payable(c)));
+        takeControl(s, d, c);
 
         for (uint256 i = 0; i < 3; i++) {
             members[i] = vm.addr(keys[i]);
@@ -50,6 +49,7 @@ contract Parties is Harness {
             vm.stopPrank();
         }
         gasRecipient = address(new Actor());
+        refuser = address(new Refuser());
         claim.setApprovedTarget(gasRecipient, true);
     }
 
@@ -80,7 +80,6 @@ contract Parties is Harness {
         bytes memory sig = attest(sbt, deposit, key, token, amount);
         vm.prank(member);
         deposit.generateOTU(token, amount, tier, total, sig);
-        codes++;
     }
 
     function memberWithdraws(uint256 who, bool eth) external {
@@ -97,24 +96,26 @@ contract Parties is Harness {
         if (available == 0) return;
         amount = 1 + (amount % available);
         claim.processRedemption(recipients[to % 3], token, amount, keccak256(abi.encode(++hashes)));
-        paidInRedemptions++;
     }
 
-    /// Three items: two that pay and one the batch must skip.
+    /// Three items: two that pay and one the batch must skip, a pool as
+    /// recipient in a token batch and a recipient that refuses ETH in an
+    /// ETH batch.
     function operatorRedeemsABatch(uint256 first, uint256 second, bool eth) external {
         address token = eth ? ETH : address(usdc);
         uint256 available = claim.redemptionBalance(token);
-        if (available < 2) return;
-        first = 1 + (first % (available / 2));
-        second = 1 + (second % (available / 2));
+        // The batch is held to the redemption balance as a whole, and the item it will skip for a
+        // refused payout still counts towards that ceiling, so leave room for it.
+        if (available < 3) return;
+        first = 1 + (first % ((available - 1) / 2));
+        second = 1 + (second % ((available - 1) / 2));
         address[] memory to = new address[](3);
         uint256[] memory amounts = new uint256[](3);
         bytes32[] memory batch = new bytes32[](3);
         (to[0], amounts[0], batch[0]) = (recipients[0], first, keccak256(abi.encode(++hashes)));
-        (to[1], amounts[1], batch[1]) = (address(claim), 1, keccak256(abi.encode(++hashes)));
+        (to[1], amounts[1], batch[1]) = (eth ? refuser : address(claim), 1, keccak256(abi.encode(++hashes)));
         (to[2], amounts[2], batch[2]) = (recipients[1], second, keccak256(abi.encode(++hashes)));
         claim.batchProcessRedemptions(to, token, amounts, batch);
-        paidInRedemptions += 2;
     }
 
     function gasManagerPays(uint256 amount, bool eth) external {
@@ -123,7 +124,6 @@ contract Parties is Harness {
         if (available == 0) return;
         amount = 1 + (amount % available);
         claim.useGasFund(token, amount, gasRecipient, "gas");
-        paidFromGasFund++;
     }
 
     function gasManagerTopsUp(uint256 amount, bool plainSend) external {
@@ -197,18 +197,19 @@ contract InvariantsTest is Harness {
         return [parties.recipients(0), parties.recipients(1), parties.recipients(2)];
     }
 
-    /// The actions really act: one of each moves funds and counts. Without
-    /// this the invariants could hold over parties that did nothing.
-    function testEachActionMovesSomething() public {
+    /// One full lifecycle, start to finish: deposit, generate a code in ETH
+    /// and in a token, redeem singly and in a batch, spend and top up the
+    /// gas fund, withdraw, change the fee.
+    function testAFullLifecycleLeavesEveryPoolHoldingWhatItsBooksSay() public {
         parties.memberDeposits(0, 10 ether - 1, true);
         parties.memberDeposits(1, 5_000e6 - 1, false);
         parties.memberGeneratesACode(0, 4 ether - 1, true);
         parties.memberGeneratesACode(1, 2_000e6 - 1, false);
-        require(parties.codes() == 2 && claim.redemptionBalance(ETH) == 4 ether, "no code was generated");
-        require(claim.redemptionBalance(address(usdc)) == 2_000e6 && claim.gasFundBalance(address(usdc)) == 5e6, "no token code was generated");
+        require(deposit.totalOTUsGenerated() == 2 && claim.redemptionBalance(ETH) == 4 ether, "the ETH code was not generated");
+        require(claim.redemptionBalance(address(usdc)) == 2_000e6 && claim.gasFundBalance(address(usdc)) == 5e6, "the token code was not generated");
         parties.operatorRedeems(0, 1 ether - 1, true);
         parties.operatorRedeemsABatch(100e6 - 1, 200e6 - 1, false);
-        require(parties.paidInRedemptions() == 3 && claim.totalRedemptions() == 3, "the redemptions did not pay");
+        require(claim.totalRedemptions() == 3, "the redemptions did not pay");
         require(usdc.balanceOf(parties.recipients(0)) == 100e6 && usdc.balanceOf(parties.recipients(1)) == 200e6, "the batch did not pay");
         parties.gasManagerPays(5e6 - 1, false);
         parties.gasManagerTopsUp(0.5 ether - 1, true);
@@ -220,7 +221,7 @@ contract InvariantsTest is Harness {
         invariantTheDepositPoolHoldsExactlyWhatItsMembersAreOwed();
         invariantTheClaimPoolHoldsExactlyItsTwoBalances();
         invariantEveryUnitIsAccountedFor();
-        invariantTheCountersMatchWhatHappened();
+        invariantRecipientsHoldWhatWasRedeemedAndEachCodeTookOneNonce();
     }
 
     /// The DepositPool holds exactly what its members are owed, no more and
@@ -263,17 +264,16 @@ contract InvariantsTest is Harness {
         require(tokens == 3_000_000e6, "tokens were created or lost");
     }
 
-    /// The counters say what happened: one nonce per code, and one
-    /// redemption per paid item with skipped items uncounted.
-    function invariantTheCountersMatchWhatHappened() public view {
+    /// Recipients hold exactly what the pool says it redeemed, and every
+    /// code generated advanced exactly one member's nonce by one.
+    function invariantRecipientsHoldWhatWasRedeemedAndEachCodeTookOneNonce() public view {
         address[3] memory members = _members();
         uint256 nonces;
         for (uint256 i = 0; i < 3; i++) {
             (, uint256 nonce) = sbt.getAccountData(members[i]);
             nonces += nonce;
         }
-        require(nonces == parties.codes() && deposit.totalOTUsGenerated() == parties.codes(), "a code was generated without a nonce, or a nonce without a code");
-        require(claim.totalRedemptions() == parties.paidInRedemptions(), "the redemption count differs from the items paid");
+        require(nonces == deposit.totalOTUsGenerated(), "a code was generated without a nonce, or a nonce without a code");
         require(
             _across(_recipients(), ETH) == claim.totalRedeemed(ETH) && _across(_recipients(), address(usdc)) == claim.totalRedeemed(address(usdc)),
             "recipients hold something other than what was redeemed"

@@ -8,7 +8,7 @@ Built by [Soulbound Security](https://soulboundsecurity.io). Reference implement
 
 Depositors are identity-linked through a non-transferable Soulbound ID (the [`SoulBoundToken`](#soulboundtoken) contract), which carries a zero-knowledge identity commitment. Recipients redeem to a fresh address using a one-time-use (OTU) redemption code. The protocol never records which deposit a redemption corresponds to.
 
-This is not a mixer. Deposits are identity-gated (Soulbound ID plus optional Privado ID zero-knowledge verification), and every OTU generation requires a per-transaction [EIP-712 signed attestation](#fee-model-and-purpose-attestation) of purpose, recorded immutably on-chain. Compliance is structural, not bolted on.
+This is not a mixer. Deposits are SBT-gated: only a Soulbound ID holder can deposit, and identity is applied to the Soulbound ID through zero-knowledge KYC (Privado ID). Every OTU generation requires a per-transaction [EIP-712 signed attestation](#fee-model-and-purpose-attestation) of purpose, which the contract verifies and which stays permanently in that transaction's data on chain. Compliance is structural, not bolted on.
 
 **Core properties:**
 
@@ -82,7 +82,7 @@ The operator, the gas manager and the controller are high-trust keys. The
 protocol bounds what each can reach and lets each be replaced; it does not
 make any of them harmless. The controller is the root of trust: it moves no
 funds, but it appoints the roles that do. Hold it in a multisig, never a
-single key, and hand it over before the pools take deposits. See
+single key, and have it accept its roles before the pools take deposits. See
 [Role and Trust Model](docs/PROTOCOL_SPEC.md#7-role-and-trust-model).
 
 The specification has the diagrams for [where the money sits](docs/PROTOCOL_SPEC.md#where-the-money-sits),
@@ -92,9 +92,9 @@ The specification has the diagrams for [where the money sits](docs/PROTOCOL_SPEC
 
 ### SoulBoundToken
 
-One Soulbound ID per address. Non-transferable, non-burnable. Holds the member's `soulboundId` (a public identifier derived on chain from the address, a deployment salt and the chain id), `zkpCommitment` (Privado ID) and EULA acceptance hash. The nonce increments on each OTU generation and provides replay protection for EIP-712 attestations.
+One Soulbound ID per address. Non-transferable, non-burnable. Holds the member's `soulboundId` (a public identifier derived on chain from the address, a salt the deployer chooses and the chain id), `zkpCommitment` (Privado ID) and EULA acceptance hash. The nonce increments on each OTU generation and provides replay protection for EIP-712 attestations.
 
-ZK commitments can be set post-mint: mint first, verify later. See [§2 SoulBoundToken](docs/PROTOCOL_SPEC.md#2-soulboundtoken).
+ZK commitments can be set, replaced or cleared post-mint: mint first, verify later. A member who joined under earlier terms can accept the current ones on chain with `acceptEula`; whether they must is the deployment's policy. See [§2 SoulBoundToken](docs/PROTOCOL_SPEC.md#2-soulboundtoken).
 
 ### DepositPool
 
@@ -110,7 +110,7 @@ See [§5 ClaimPool](docs/PROTOCOL_SPEC.md#5-claimpool) and [§7 Role and Trust M
 
 ## Fee Model and Purpose Attestation
 
-Fees are bound to declared purpose. Every OTU generation requires an EIP-712 signed attestation, which the contract verifies and records on-chain before applying the matching fee tier. No OTU can be generated without one. Fees are charged **on top** of the OTU face value, not deducted from it. See [§3 Fee Structure](docs/PROTOCOL_SPEC.md#fee-structure).
+Fees are bound to declared purpose. Every OTU generation requires an EIP-712 signed attestation, which the contract verifies before applying the matching fee tier; the signature stays permanently in the transaction's data on chain. No OTU can be generated without one. Fees are charged **on top** of the OTU face value, not deducted from it. See [§3 Fee Structure](docs/PROTOCOL_SPEC.md#fee-structure).
 
 | Declared purpose | Protocol fee | Gas fee | Total at the reference gas fee | Status |
 |------------------|-------------|---------|-------|--------|
@@ -153,12 +153,15 @@ sbf-protocol/
 │   ├── SoulBoundDeployer.sol
 │   └── interfaces/
 │       └── ISoulBoundToken.sol
-├── test/
+├── test/                      # published tests, no test library
 ├── scripts/
+│   └── Deploy.s.sol           # one-transaction deployment, and its verification
 ├── docs/
 │   └── PROTOCOL_SPEC.md
-├── audits/
+├── audits/                    # dated review records
+├── .github/workflows/         # builds and runs the tests on every push
 ├── CLAUDE.md
+├── TESTING.md
 ├── foundry.toml
 ├── LICENSE
 └── README.md
@@ -188,8 +191,8 @@ forge test --gas-report
 Target chain: **Arbitrum One** (mainnet) / **Arbitrum Sepolia** (testnet).
 
 Deploy with the script. It deploys the whole system in one transaction and
-hands the controller roles straight to the address you name, so the
-account that sends the transaction never holds one:
+nominates the address you name for the controller roles, so the account
+that sends the transaction never holds or is offered one:
 
 ```bash
 export CONTROLLER=0x...          # who administers the system: a multisig
@@ -198,23 +201,53 @@ export GAS_MANAGER=0x...         # who sends and tops up the gas fund
 export OPERATOR=0x...            # who pays redemptions
 export EULA_HASH=0x...           # the terms hash members accept when they join
 export GAS_FEE_BPS=25            # fixed for the life of the system; 0 to 500
+export DOMAIN_NAME="Your Name"    # what members see in their wallet when they sign; fixed for the life of the system
+export ID_SALT=0x...             # your own salt for member identifiers: any 32-byte value unique to this
+                                 # deployment, e.g. $(cast keccak "a phrase of your own"); fixed for the life of the system
 export TOKENS=0x...,0x...        # optional; ETH is always listed
 
 forge script scripts/Deploy.s.sol --tc Deploy --rpc-url $RPC_URL --broadcast
 ```
 
 Supply the sending key the way your own key handling requires; the script
-never reads a private key. It reads the deployed system back and fails
-unless every role, the treasury, the gas fee, the terms and the token list
-are as asked. The sequence, and deploying by hand, are in
+never reads a private key. Before it sends anything it checks that the
+system it is about to create carries every role, the treasury, the gas fee,
+the name, the identifier salt, the terms and the token list it was given. That proves the code
+does what the environment asked. It cannot tell you the environment was
+right.
+
+Next, the controller takes its roles: it calls `acceptController()` on each
+of the three contracts, which a multisig can send as one batched
+transaction. Until it does, the roles rest with a contract that has no
+functions, so nothing can be administered and nothing is at risk. A
+controller address that cannot act can never accept, which turns a
+mistyped address into a redeployment instead of a live system nobody can
+administer.
+
+Then verify, before any address is published. Take the expected values
+from the record they came from (the multisig's own, the signed terms), not
+from the shell that deployed, add the three deployed addresses, and run:
+
+```bash
+export SBT=0x... DEPOSIT_POOL=0x... CLAIM_POOL=0x...
+forge script scripts/Deploy.s.sol --tc Verify --rpc-url $RPC_URL
+```
+
+It reads the chain, sends nothing, and fails unless the three contracts
+are linked to each other, carry exactly those values, and the controller
+has accepted all three roles. The sequence, and
+deploying by hand, are in
 [§6 SoulBoundDeployer](docs/PROTOCOL_SPEC.md#6-soulbounddeployer).
 
 **Redemption: single or batch.** Most deployments only need
 `processRedemption`. `batchProcessRedemptions` is for volume, and for
 privacy on public redemptions, where paying many recipients in one
 transaction breaks the timing link between a code being presented and its
-payout. A batch skips a bad item and never reverts for one; settle against
-the per-item events. See [§5 Batch Redemption](docs/PROTOCOL_SPEC.md#batch-redemption).
+payout. A batch skips a bad item, a payout the recipient or the token
+refuses included, and never reverts for one; settle against the per-item
+events. Whether a recipient can actually be paid is checked off chain,
+before a redemption is queued: see
+[§9 Checking a redemption before it is queued](docs/PROTOCOL_SPEC.md#checking-a-redemption-before-it-is-queued). See [§5 Batch Redemption](docs/PROTOCOL_SPEC.md#batch-redemption).
 
 ## Testing
 
@@ -231,7 +264,7 @@ See [TESTING.md](TESTING.md) for full test coverage documentation and contributi
 | September 2026 | Architecture-level protocol security review | Published as [Where Privacy Actually Lives](https://blog.soulbound.finance/p/where-privacy-actually-lives) |
 | October 2026 | Full-stack data-flow architecture review (internal): user, money, and points paths traced end to end across the reference platform and protocol, with trust-boundary and key-custody analysis; protocol reviewed at [`cb13cf2`](https://github.com/SoulboundSecurity/sbf-protocol/commit/cb13cf2) | Technical companion published as [Soulbound Finance: Security and Privacy](https://blog.soulbound.finance/p/soulbound-finance-security-and-privacy); `ClaimPool` role administration moved to a dedicated controller role. Full record in [`audits/2026-10-11-internal-role-administration.md`](audits/2026-10-11-internal-role-administration.md) |
 | October 2026 | Zero-semantics review (internal): every on-chain default, zero, and absent value checked against the vulnerability class in [When Zero Meant Trusted](https://blog.soulbound.finance/p/when-zero-meant-trusted-how-a-default) | No findings; deliberate zero-sentinels documented with their boundaries. Full record in [`audits/2026-10-13-zero-semantics-review.md`](audits/2026-10-13-zero-semantics-review.md) |
-| November 2026 | **Audit on sbs-engage** of the whole repository at [`ec55584`](https://github.com/SoulboundSecurity/sbf-protocol/commit/ec55584), reading this repository only, with the design as the specification states it ([`sbf-protocol-agpl3-lic_review.pdf`](audits/sbf-protocol-agpl3-lic_review.pdf), [`sbf-protocol-agpl3-lic_review.md`](audits/sbf-protocol-agpl3-lic_review.md)) | No Critical or High. 1 Medium and 2 Low, all three open and listed below |
+| November 2026 | **Audit on sbs-engage** of the whole repository at [`ec55584`](https://github.com/SoulboundSecurity/sbf-protocol/commit/ec55584), reading this repository only, with the design as the specification states it ([`sbf-protocol-agpl3-lic_review.pdf`](audits/sbf-protocol-agpl3-lic_review.pdf), [`sbf-protocol-agpl3-lic_review.md`](audits/sbf-protocol-agpl3-lic_review.md)) | No Critical or High. Three raised: one ruled Informational, two Low fixed in 1.1.0, all listed below |
 
 Gakarot subsequently joined Soulbound Security as Director of Blockchain Security; later reviews are internal. Further independent third-party assurance will follow alongside our wider certification programme.
 
@@ -251,9 +284,9 @@ was done with each:
 
 | ID | Finding | Severity | Disposition |
 | --- | --- | --- | --- |
-| M-1 | The gas fund's recipient list accepts either pool, so a gas fund payment sent to a pool is stranded: no function can move it | Medium | Open. Until it is fixed, the controller never approves a pool as a gas fund recipient |
-| L-1 | The deployment script's check runs before the transaction is sent and compares the result with the inputs it was given, where the documents describe it as reading the deployed system back | Low | Open. Until it is fixed, read the controller on all three contracts, the operator, the gas manager, the treasury and the gas fee from the chain after the transaction is mined, and compare them with an independent record before publishing any address |
-| L-2 | A batch of ERC-20 payouts reverts as a whole when the token refuses one recipient, where the documents say a batch never reverts for one bad item | Low | Open. Until it is fixed, simulate token payouts before queueing a batch, as for ETH |
+| M-1 | The gas fund's recipient list accepts either pool, so a gas fund payment sent to a pool is stranded: no function can move it | Raised as Medium | Informational, by the owner's ruling, and no contract change. It takes two privileged keys making the same mistake: the controller lists a pool and the gas manager then pays it. The recipient list is the control, no member or outside input reaches the path, and the most it can strand is the gas fund. Stated in [§5 Gas Fund](docs/PROTOCOL_SPEC.md#gas-fund) and [§10](docs/PROTOCOL_SPEC.md#10-assumptions-and-known-limits); the keys are described in [§7](docs/PROTOCOL_SPEC.md#7-role-and-trust-model). The report prints the ruling beside the finding |
+| L-1 | The deployment script's check runs before the transaction is sent and compares the result with the inputs it was given, where the documents describe it as reading the deployed system back | Low | Fixed in 1.1.0. The documents and the script now say what the check is, and `scripts/Deploy.s.sol` has a `Verify` contract that reads the mined system from the chain and fails unless it is linked and carries the expected values. The controller role is also now taken by acceptance, so an address that cannot act can never hold it. See [Deployment](#deployment) |
+| L-2 | A batch of ERC-20 payouts reverts as a whole when the token refuses one recipient, where the documents say a batch never reverts for one bad item | Low | Fixed in 1.1.0. A batch now skips a payout that is refused, by a token or by a recipient that rejects ETH, leaves that item's hash unused and its amount in the redemption balance, and pays the rest. See [§5 Batch Redemption](docs/PROTOCOL_SPEC.md#batch-redemption) |
 
 The audit was one sbs-engage run:
 
@@ -262,9 +295,16 @@ The audit was one sbs-engage run:
 | Audit | `ec55584` | The whole repository, in eight sections | Three findings: one Medium, two Low |
 
 `sbf-protocol-agpl3-lic_review.pdf` and `sbf-protocol-agpl3-lic_review.md`
-are the harness's report and record of that run. The record also lists
-what was observed below the reporting bar, including where the documents
-and the earlier entries in `audits/` have fallen behind the code.
+are the harness's report and record of that run, which read the source
+before 1.1.0.
+
+Entries in `audits/` are dated records and are not edited. The May and
+October 2026 entries describe the source as it was then: a
+`useGasFundApprove` function and a `useGasFund` that took call data (both
+removed in [`ac8010b`](https://github.com/SoulboundSecurity/sbf-protocol/commit/ac8010b)),
+a five-argument `deploySystem`, and an identifier salt held as a constant
+in the source. The [specification](docs/PROTOCOL_SPEC.md) describes the
+source as it is.
 
 To report a vulnerability: **security@soulboundsecurity.io**
 

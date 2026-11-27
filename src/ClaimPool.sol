@@ -20,7 +20,7 @@ interface IERC20Send {
  *      manager's behalf, so that role cannot reach the redemption balance.
  *      All role changes carry appointment semantics — administrative authority
  *      never travels with the role it administers.
- * @custom:security-contact security@soulbound.finance
+ * @custom:security-contact security@soulboundsecurity.io
  */
 contract ClaimPool {
     // ─── Access Control ────────────────────────────────────────────────
@@ -29,6 +29,7 @@ contract ClaimPool {
     address public depositPool;        // Only source of inbound funds
     address public gasManager;         // Sends the gas fund to approved recipients; tops it up with ETH
     address public controller;         // Role administration
+    address public pendingController;  // Nominated by the controller; holds nothing until it accepts
     address public constant ETH = address(0);
 
     // ─── Per-Token Balances ────────────────────────────────────────────
@@ -203,9 +204,11 @@ contract ClaimPool {
         uint256 processedCount = 0;
 
         // A batch never reverts for one bad item. An item is skipped, and its hash left unused, when the
-        // hash is already processed, the amount is zero, or the recipient is the zero address or a pool.
-        // Pre-calculate the total with those same filters. A hash repeated inside one batch is counted
-        // here each time and paid once below, so this can overstate and revert: it fails closed.
+        // hash is already processed, the amount is zero, the recipient is the zero address or a pool, or
+        // the payout itself is refused (a recipient that rejects ETH, a token that blocks the recipient).
+        // The batch as a whole is still held to the redemption balance: pre-calculate the total with the
+        // first three filters. A hash repeated inside one batch, or an item later refused, is counted
+        // here and not paid below, so this can overstate and revert: it fails closed.
         for (uint256 i = 0; i < length;) {
             if (!processedRedemptions[redemptionHashes[i]] && amounts[i] > 0 && _payable(recipients[i])) {
                 totalAmount += amounts[i];
@@ -222,15 +225,22 @@ contract ClaimPool {
                 continue;
             }
 
+            // Settle before the payout, and undo exactly that if the payout is refused
             processedRedemptions[redemptionHashes[i]] = true;
             redemptionBalance[token] -= amounts[i];
+
+            if (!_send(token, recipients[i], amounts[i])) {
+                processedRedemptions[redemptionHashes[i]] = false;
+                redemptionBalance[token] += amounts[i];
+                unchecked { ++i; }
+                continue;
+            }
+
             actualTotal += amounts[i];
             unchecked {
                 ++totalRedemptions;
                 ++processedCount;
             }
-
-            _transfer(token, recipients[i], amounts[i]);
 
             emit Redeemed(recipients[i], token, amounts[i], redemptionHashes[i], block.timestamp);
             unchecked { ++i; }
@@ -288,23 +298,30 @@ contract ClaimPool {
 
     // ─── Internal ──────────────────────────────────────────────────────
 
-    /**
-     * @dev Shared send path for ETH (low-level call) and ERC-20 (transfer).
-     *      Reverts TransferFailed on either failure mode.
-     */
     /// @dev A redemption may be paid to any address except the zero address and the two pools.
     function _payable(address recipient) internal view returns (bool) {
         return recipient != address(0) && recipient != address(this) && recipient != depositPool;
     }
 
-    function _transfer(address token, address to, uint256 amount) internal {
+    /**
+     * @dev Shared send path for ETH (low-level call) and ERC-20 (transfer).
+     *      Reports a refusal instead of reverting: a recipient that rejects
+     *      ETH, or a token that reverts or returns false. The batch path
+     *      skips on false; every other path goes through _transfer.
+     */
+    function _send(address token, address to, uint256 amount) internal returns (bool success) {
         if (token == ETH) {
-            (bool success,) = to.call{value: amount}("");
-            if (!success) revert TransferFailed();
+            (success,) = to.call{value: amount}("");
         } else {
-            bool success = IERC20Send(token).transfer(to, amount);
-            if (!success) revert TransferFailed();
+            try IERC20Send(token).transfer(to, amount) returns (bool sent) {
+                success = sent;
+            } catch {}
         }
+    }
+
+    /// @dev _send, reverting TransferFailed on a refusal.
+    function _transfer(address token, address to, uint256 amount) internal {
+        if (!_send(token, to, amount)) revert TransferFailed();
     }
 
     // ─── Admin ─────────────────────────────────────────────────────────
@@ -349,16 +366,29 @@ contract ClaimPool {
     }
 
     /**
-     * @notice Transfer the controller role
+     * @notice Nominate a new controller. The role moves when the nominee
+     *         calls acceptController, and not before; a later nomination
+     *         replaces an earlier one.
      * @dev The controller administers roles and the target whitelist and can
      *      never move funds. Multisig custody expected; see
      *      docs/PROTOCOL_SPEC.md section 7.
      * @param newController New controller address
      */
     function transferController(address newController) external onlyController validAddress(newController) {
+        pendingController = newController;
+    }
+
+    /**
+     * @notice Take the controller role, as the address the controller nominated
+     * @dev The handover is complete only here, so a role can never pass to an
+     *      address that cannot act.
+     */
+    function acceptController() external {
+        if (msg.sender != pendingController) revert UnauthorizedAccess();
         address old = controller;
-        controller = newController;
-        emit ControllerTransferred(old, newController);
+        controller = msg.sender;
+        pendingController = address(0);
+        emit ControllerTransferred(old, msg.sender);
     }
 
     /**
@@ -405,17 +435,14 @@ contract ClaimPool {
     }
 
     /**
-     * @dev Accepts ETH from exactly two senders: the gas manager (swap proceeds
-     *      and top-ups, credited to the ETH gas fund) and the DepositPool
-     *      (fund reception; accounting happens in receiveFundsETH). All other
-     *      senders revert.
+     * @dev Accepts ETH from the gas manager only (swap proceeds and top-ups),
+     *      credited to the ETH gas fund. The DepositPool funds this contract
+     *      through receiveFundsETH, never by a plain send. All other senders
+     *      revert.
      */
     receive() external payable {
-        if (msg.sender == gasManager) {
-            gasFundBalance[ETH] += msg.value;
-            emit GasFundDeposited(msg.sender, msg.value);
-            return;
-        }
-        if (msg.sender != depositPool) revert UnauthorizedAccess();
+        if (msg.sender != gasManager) revert UnauthorizedAccess();
+        gasFundBalance[ETH] += msg.value;
+        emit GasFundDeposited(msg.sender, msg.value);
     }
 }

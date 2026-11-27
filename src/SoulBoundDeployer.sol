@@ -13,7 +13,7 @@ import "./ClaimPool.sol";
  *      msg.sender; the ClaimPool operator is set directly from the _operator
  *      parameter. Sequence and recommended ceremony: docs/PROTOCOL_SPEC.md
  *      section 6.
- * @custom:security-contact security@soulbound.finance
+ * @custom:security-contact security@soulboundsecurity.io
  */
 contract SoulBoundDeployer {
     // Deployment state
@@ -25,7 +25,7 @@ contract SoulBoundDeployer {
 
     // Metadata
     uint256 public deployedAt;
-    string public constant VERSION = "1.0.0";
+    string public constant VERSION = "1.1.0";
     uint256 public immutable chainId;
 
     // Events
@@ -42,8 +42,6 @@ contract SoulBoundDeployer {
     // Errors
     error InvalidAddress();
     error InvalidEulaHash();
-    error LinkingFailed();
-    error HandoffFailed();
     error AlreadyDeployed();
 
     /**
@@ -63,12 +61,20 @@ contract SoulBoundDeployer {
      * @param _gasFeeBps Gas fee for this deployment, in basis points of each
      *        code's face value; fixed once deployed, zero allowed, capped by
      *        DepositPool.MAX_GAS_FEE_BPS
+     * @param _domainName The EIP-712 domain name members sign under: what
+     *        their wallet shows as the party asking. Fixed once deployed;
+     *        empty is refused
+     * @param _idSalt The deployer's own choice of salt for this deployment's
+     *        member identifiers: any 32-byte value unique to the deployment.
+     *        Fixed once deployed; zero is refused
      * @param _tokens ERC-20 token addresses to whitelist (ETH is automatic)
      * @return _sbt SoulBoundToken address
      * @return _deposit DepositPool address
      * @return _claim ClaimPool address
      *
-     * @dev Controller role for all three contracts goes to msg.sender; the
+     * @dev msg.sender is nominated controller of all three contracts and takes
+     *      each role by calling acceptController; until it does, the roles
+     *      rest with this contract, which can do nothing with them. The
      *      ClaimPool operator never transits the deploying address and signs
      *      nothing during deployment. Recommended ceremony (multisig for all
      *      role inputs, operator appointed later by the controller):
@@ -80,6 +86,8 @@ contract SoulBoundDeployer {
         address _operator,
         bytes32 _eulaHash,
         uint256 _gasFeeBps,
+        string calldata _domainName,
+        bytes32 _idSalt,
         address[] calldata _tokens
     ) external returns (
         address _sbt,
@@ -95,9 +103,9 @@ contract SoulBoundDeployer {
         gasManager = _gasManager;
         deployedAt = block.timestamp;
 
-        SoulBoundToken sbt = new SoulBoundToken(address(this));
+        SoulBoundToken sbt = new SoulBoundToken(address(this), _idSalt);
 
-        DepositPool deposit = new DepositPool(address(sbt), address(this), _gasFeeBps);
+        DepositPool deposit = new DepositPool(address(sbt), address(this), _gasFeeBps, _domainName);
 
         ClaimPool claim = new ClaimPool();
 
@@ -105,9 +113,14 @@ contract SoulBoundDeployer {
         depositPool = address(deposit);
         claimPool = payable(address(claim));
 
-        if (!_linkContracts(sbt, deposit, claim, _protocolTreasury, _gasManager, _eulaHash)) {
-            revert LinkingFailed();
-        }
+        // Wire every reference while this contract holds all controller roles. A failure in any
+        // step reverts the whole deployment with that step's own reason.
+        sbt.setDepositPool(address(deposit));
+        sbt.setEulaHash(_eulaHash);
+        deposit.setClaimPool(address(claim));
+        deposit.setProtocolTreasury(_protocolTreasury);
+        claim.setDepositPool(address(deposit));
+        claim.setGasManager(_gasManager);
 
         // List each token once and remember which were listed, so the event reports what happened
         address[] memory listed = new address[](_tokens.length);
@@ -123,9 +136,12 @@ contract SoulBoundDeployer {
         }
         assembly { mstore(listed, listedCount) }
 
-        if (!_handoffRoles(sbt, deposit, claim, msg.sender, _operator)) {
-            revert HandoffFailed();
-        }
+        // Appoint the operator and nominate the caller as controller of all three. This contract
+        // has no other function that could use the roles it holds until the caller accepts them.
+        sbt.transferController(msg.sender);
+        deposit.transferController(msg.sender);
+        claim.changeOperator(_operator);
+        claim.transferController(msg.sender);
 
         emit SystemDeployed(
             sbtContract,
@@ -138,56 +154,6 @@ contract SoulBoundDeployer {
         emit TokensConfigured(listed);
 
         return (sbtContract, depositPool, claimPool);
-    }
-
-    /**
-     * @dev Wires every inter-contract reference while this contract holds all
-     *      controller roles. Any failure returns false and deploySystem reverts
-     *      the entire deployment.
-     */
-    function _linkContracts(
-        SoulBoundToken sbt,
-        DepositPool deposit,
-        ClaimPool claim,
-        address _protocolTreasury,
-        address _gasManager,
-        bytes32 _eulaHash
-    ) internal returns (bool) {
-        // SBT → DepositPool link
-        try sbt.setDepositPool(address(deposit)) {} catch { return false; }
-
-        // Set EULA on SBT
-        try sbt.setEulaHash(_eulaHash) {} catch { return false; }
-
-        // DepositPool → ClaimPool + Treasury
-        try deposit.setClaimPool(address(claim)) {} catch { return false; }
-        try deposit.setProtocolTreasury(_protocolTreasury) {} catch { return false; }
-
-        // ClaimPool configuration
-        try claim.setDepositPool(address(deposit)) {} catch { return false; }
-        try claim.setGasManager(_gasManager) {} catch { return false; }
-
-        return true;
-    }
-
-    /**
-     * @dev changeOperator must precede ClaimPool's transferController: this
-     *      contract must still hold the ClaimPool controller role when it
-     *      appoints _operator.
-     */
-    function _handoffRoles(
-        SoulBoundToken sbt,
-        DepositPool deposit,
-        ClaimPool claim,
-        address newOwner,
-        address _operator
-    ) internal returns (bool) {
-        try sbt.transferController(newOwner) {} catch { return false; }
-        try deposit.transferController(newOwner) {} catch { return false; }
-        try claim.changeOperator(_operator) {} catch { return false; }
-        try claim.transferController(newOwner) {} catch { return false; }
-
-        return true;
     }
 
     // ─── View Functions ────────────────────────────────────────────────
@@ -237,67 +203,9 @@ contract SoulBoundDeployer {
         if (!depositConfigured) return false;
 
         ClaimPool claim = ClaimPool(payable(claimPool));
-        if (claim.depositPool() != depositPool || claim.gasManager() != gasManager) return false;
+        if (claim.depositPool() != depositPool || claim.gasManager() == address(0)) return false;
 
         return true;
-    }
-
-    /**
-     * @notice Post-deploy diagnostic: every wiring problem found, as strings
-     * @dev View-only convenience for deploy scripts and explorers; an empty
-     *      issues list with isValid true means the system is fully linked.
-     */
-    function validateDeployment() external view returns (
-        bool isValid,
-        string[] memory issues
-    ) {
-        string[] memory tempIssues = new string[](10);
-        uint256 issueCount = 0;
-
-        if (sbtContract == address(0)) {
-            tempIssues[issueCount++] = "SBT not deployed";
-        }
-        if (depositPool == address(0)) {
-            tempIssues[issueCount++] = "DepositPool not deployed";
-        }
-        if (claimPool == address(0)) {
-            tempIssues[issueCount++] = "ClaimPool not deployed";
-        }
-
-        if (sbtContract != address(0) && depositPool != address(0)) {
-            SoulBoundToken sbt = SoulBoundToken(sbtContract);
-            if (sbt.depositPoolContract() != depositPool) {
-                tempIssues[issueCount++] = "SBT not linked to DepositPool";
-            }
-            if (sbt.currentEulaHash() == bytes32(0)) {
-                tempIssues[issueCount++] = "EULA hash not set on SBT";
-            }
-        }
-
-        if (depositPool != address(0)) {
-            DepositPool deposit = DepositPool(payable(depositPool));
-            (bool configured,,) = deposit.getConfiguration();
-            if (!configured) {
-                tempIssues[issueCount++] = "DepositPool not fully configured";
-            }
-        }
-
-        if (claimPool != address(0)) {
-            ClaimPool claim = ClaimPool(payable(claimPool));
-            if (claim.depositPool() != depositPool) {
-                tempIssues[issueCount++] = "ClaimPool not linked to DepositPool";
-            }
-            if (claim.gasManager() == address(0)) {
-                tempIssues[issueCount++] = "ClaimPool gas manager not set";
-            }
-        }
-
-        string[] memory finalIssues = new string[](issueCount);
-        for (uint256 i = 0; i < issueCount; i++) {
-            finalIssues[i] = tempIssues[i];
-        }
-
-        return (issueCount == 0, finalIssues);
     }
 
     /**

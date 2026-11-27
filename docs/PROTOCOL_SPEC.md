@@ -1,6 +1,6 @@
 # SBF Protocol Specification
 
-**Version:** 1.0
+**Version:** 1.1
 **Chain:** Arbitrum One (mainnet), Arbitrum Sepolia (testnet)
 **License:** AGPL-3.0
 
@@ -113,11 +113,16 @@ Non-transferable identity token. One per address. Cannot be burned or transferre
 | `mintedAt` | `uint256` | Block timestamp at mint. |
 | `eulaHash` | `bytes32` | EULA hash accepted at mint time. |
 
-`ACCOUNT_ID_SALT` is a `private constant` set to `"YOURSALT"` in the upstream
-AGPL-3.0 source — **forks SHOULD replace it with a value unique to their
-deployment** to prevent cross-deployment identifier collision. The view
-function `generateSoulboundId(address)` returns exactly what a fresh mint by
-that address would produce (canonical predictor, useful for off-chain dApps).
+`ACCOUNT_ID_SALT` is set at construction and fixed from then on; zero is
+refused. It namespaces identifiers per deployment, so one address has a
+different identifier in each. The salt is the deployer's own choice: any
+32-byte value unique to the deployment, passed to `deploySystem` (the
+script reads it from `ID_SALT`). There is nothing to edit in the source.
+It is not a secret, since it is in the deployment transaction, and nothing
+on chain reads the identifier; it matters to an off-chain system that keys
+on it. The view function `generateSoulboundId(address)`
+returns exactly what a fresh mint by that address would produce (canonical
+predictor, useful for off-chain dApps).
 
 ### Mint Flow
 
@@ -133,7 +138,7 @@ colliding identifiers — see [audits/2026-05-28-gakarot-disclosure.md](../audit
 
 ### ZKP Commitment
 
-The `zkpCommitment` field is a placeholder at mint (can be `bytes32(0)`) and is updated post-mint via `updateZKPCommitment()`. Only the SBT holder can update their own commitment. This supports deferred Privado ID verification — mint first, verify later.
+The `zkpCommitment` field is a placeholder at mint (can be `bytes32(0)`) and is set, replaced or cleared (set back to `bytes32(0)`) post-mint via `updateZKPCommitment()`. Only the SBT holder can update their own commitment. This supports deferred Privado ID verification: mint first, verify later.
 
 A commitment is whatever its holder writes. It is public, every value a
 member has ever set stays in the event log, and nothing makes it unique or
@@ -144,8 +149,13 @@ secret: it is a public hash of the address, a deployment salt and the chain
 id.
 
 The terms hash is checked at mint. Changing `currentEulaHash` afterwards
-gates new mints only; existing holders keep the hash they accepted and are
-not asked again by the contracts.
+gates new mints only: existing holders keep the hash they accepted, and
+the contracts never demand another. A member can accept the current terms
+at any time with `acceptEula(hash)`, which records the new hash against
+them and emits `EulaAccepted`. The contracts gate nothing on it. Whether
+members who joined under earlier terms carry on under those, or must
+accept the current ones before a new code is issued to them, is each
+deployment's policy, applied off chain where codes are issued.
 
 ### Nonce
 
@@ -157,10 +167,12 @@ Incremented exclusively by DepositPool during OTU generation. Serves as replay p
 |----------|--------|
 | `mintSBT` | Anyone (one per address) |
 | `updateZKPCommitment` | SBT holder only |
+| `acceptEula` | SBT holder only |
 | `incrementNonce` | DepositPool contract only |
 | `setDepositPool` | Controller (one-time) |
 | `setEulaHash` | Controller |
-| `transferController` | Controller |
+| `transferController` | Controller (nominates; nothing moves yet) |
+| `acceptController` | The nominated address only |
 
 ---
 
@@ -186,12 +198,17 @@ rebasing token, or one that can turn either on later, would leave the pools
 holding less than they owe. `addToken` does not check; the controller's
 whitelist is the control.
 
+`supportedTokens` is a token's current status. `tokenList` is the record of
+every token ever listed, each once: a token taken off the list and put back
+is not added to it again.
+
 ### Deposit
 
 No fees on deposit. SBT required.
 
-- ERC-20: `deposit(token, amount)` — requires prior `approve()`.
-- ETH: `depositETH()` — send ETH with the call.
+- ERC-20: `deposit(token, amount)`: requires prior `approve()`.
+- ETH: `depositETH()`: send ETH with the call. A plain ETH transfer to the
+  DepositPool is refused: it would be credited to nobody.
 
 Deposits are tracked per-user per-token in internal accounting. Tokens are held by the DepositPool contract.
 
@@ -263,7 +280,9 @@ User Balance
     └── OTU Amount + Gas Fee ──► ClaimPool (via receiveFunds/receiveFundsETH)
 ```
 
-Protocol fees never pass through ClaimPool.
+Protocol fees never pass through ClaimPool. When the protocol fee is zero,
+because the rate is zero or the amount is small enough to round to zero,
+nothing is sent to the treasury at all.
 
 ### Emergency Withdrawal
 
@@ -283,24 +302,33 @@ For ETH the refund is a call to the caller's own address. Off-chain code that re
 | `setProtocolTreasury` | Controller (never a pool's own address) |
 | `toggleCommercial` | Controller |
 | `updateFees` | Controller |
-| `transferController` | Controller |
+| `transferController` | Controller (nominates; nothing moves yet) |
+| `acceptController` | The nominated address only |
 
 ---
 
 ## 4. EIP-712 Fee Attestation
 
-Each OTU generation requires an EIP-712 typed data signature from the caller. This creates a human-readable signing prompt in the wallet and an immutable on-chain record of the attestation.
+Each OTU generation requires an EIP-712 typed data signature from the caller. This creates a human-readable signing prompt in the wallet, and the signature stays permanently in that transaction's data on chain (see Where the Record Lives).
 
 ### Domain
 
 ```
 EIP712Domain(
-    string name = "SoulBound Finance",
+    string name = <the deployment's own name>,
     string version = "1",
     uint256 chainId,
     address verifyingContract = <DepositPool address>
 )
 ```
+
+The name is each deployment's own. It is what a member's wallet shows as the
+party asking for the signature, so a licensee's members sign under the
+licensee's name and nobody else's. It is passed to `deploySystem`, fixed in
+the DepositPool at construction, and cannot be empty. Read it from the chain
+with `eip712Domain()` (EIP-5267), which returns the name, the version, the
+chain id the separator was fixed to and the DepositPool address; a client
+builds its typed data from that and needs no configured copy.
 
 ### Attestation Struct
 
@@ -326,8 +354,9 @@ The purpose string is hashed (`keccak256`) in the struct. The wallet displays th
 
 ### Attestation as Legal Record
 
-The EIP-712 signature creates an immutable on-chain record of the user's
-purpose declaration at the moment of OTU generation. If a user selects
+The EIP-712 signature is a permanent record of the user's purpose
+declaration at the moment of OTU generation: the contract verifies it, and
+it stays in the chain's transaction data. If a user selects
 CHARITABLE for a commercial transaction, they have cryptographically signed
 a false attestation on an immutable ledger. Compliance exposure for false
 attestations rests with the signer, not the protocol.
@@ -340,6 +369,11 @@ transaction, which is permanent chain data. `OTUGenerated` records the
 member, token, amount, fees, tier and the member's nonce after the
 increment. To rebuild the signed digest from the chain, take the signature
 from the call data and use the event's nonce minus one.
+
+If the member's account runs code (EIP-7702, section 9), `generateOTU` can
+be an inner call. The signature is then in the outer transaction's data or
+its trace, not at a fixed place in the call data. The `OTUGenerated` event
+still shows that a valid signature for that nonce was required.
 
 ### Replay Prevention
 
@@ -366,6 +400,9 @@ ClaimPool receives redemption funds, and the gas fee on each code, exclusively f
 - `receiveFunds(token, otuAmount, gasFee)` — ERC-20 tokens
 - `receiveFundsETH(otuAmount, gasFee)` — native ETH (with `msg.value` validation)
 
+A plain ETH transfer from the DepositPool is refused like anyone else's;
+only the gas manager's is accepted (see Gas Fund).
+
 These update per-token accounting:
 - `redemptionBalance[token]` — available for OTU redemptions
 - `gasFundBalance[token]`: the gas fund, which pays for the deployment's on-chain operation (see Gas Fund below)
@@ -379,7 +416,9 @@ These update per-token accounting:
   are credited to nobody.
 - Checks `redemptionHash` has not been processed (double-spend prevention).
 - Deducts from `redemptionBalance[token]`.
-- Transfers tokens to recipient.
+- Transfers tokens to recipient. If the payout is refused (a recipient that
+  rejects ETH, a token that reverts or returns false) the call reverts with
+  `TransferFailed` and nothing is marked or debited.
 - Emits `Redeemed` event.
 
 The recipient address is used for the transfer and emitted in the event. It is not stored in any persistent mapping; it is permanent in the `Redeemed` log, as any event is.
@@ -392,6 +431,14 @@ hash is supplied by the operator and bound to nothing on chain; the contract
 uses it only to make sure each is paid once. That is the hybrid custody
 model, not a gap in it (section 7).
 
+A `redemptionHash` is public from the moment a redemption is submitted,
+whether or not it is paid: an item a batch skips, and a transaction that
+reverts, both show the hash while the code behind it is still unredeemed.
+The operator must therefore derive it so that the code cannot be recovered
+from it: a code with enough entropy that the hash cannot be searched, or a
+keyed hash. A plain hash of a short code would let an observer recover a
+live code.
+
 A code that is never redeemed leaves its face value in the redemption
 balance. The contracts have no expiry and no refund path; what becomes of an
 unredeemed code is the operator's policy.
@@ -402,7 +449,9 @@ unredeemed code is the operator's policy.
 
 Processes multiple redemptions in a single transaction. Single token per batch for gas efficiency. The maximum batch size is 50, set at construction, with no setter.
 
-**A batch never reverts for one bad item. That is deliberate.** It skips, without an event and leaving the hash unused, any item whose hash is already processed, whose amount is zero, or whose recipient is the zero address or a pool, and pays the rest. One bad redemption must not hold up every other redemption in the batch. A batch that succeeds has therefore not necessarily paid every item: the per-item `Redeemed` events and the count in `BatchRedeemed` are the record, and an operator settles against those, not against the transaction's success. A hash that appears twice in one batch is paid once but counted twice in the up-front balance check, so such a batch can revert with `InsufficientBalance` near the balance limit.
+**A batch never reverts for one bad item. That is deliberate.** It skips, without an event and leaving the hash unused, any item whose hash is already processed, whose amount is zero, whose recipient is the zero address or a pool, or whose payout is refused: a recipient that rejects ETH, or a token that reverts or returns false for that recipient. It pays the rest. One bad redemption must not hold up every other redemption in the batch. A batch that succeeds has therefore not necessarily paid every item: the per-item `Redeemed` events and the count in `BatchRedeemed` are the record, and an operator settles against those, not against the transaction's success. A skipped item can be submitted again, singly or in a later batch.
+
+The batch as a whole is still held to the redemption balance. The up-front check adds up every item that is not skipped for its hash, amount or recipient address, so a hash that appears twice, or an item whose payout is then refused, is counted there and not paid. Near the balance limit such a batch reverts with `InsufficientBalance` and pays nothing: it fails closed. A batch also fails whole if the call is malformed (size and shape), if the token is not a contract that returns a bool, or if it runs out of gas; a recipient that burns the gas it is given can cause the second, which is one reason a redemption is checked off chain before it is queued (section 9).
 
 **Which to use.** Most deployments will only ever need `processRedemption`: one code, one payout, one clear result. Batching earns its keep in two cases. One is volume, where it saves gas and operator transactions. The other is privacy on public redemptions: paying many recipients in one transaction, at a time of the operator's choosing, takes away the one-to-one timing between a code being presented and a payout appearing on chain.
 
@@ -425,11 +474,13 @@ flowchart LR
 `useGasFund(token, amount, target, purpose)` sends `amount` of `token` from
 the gas fund to `target`. Gas manager only. `target` must be on the
 controller's recipient list, and `amount` cannot exceed
-`gasFundBalance[token]`. It is a plain transfer. ETH supported.
+`gasFundBalance[token]`. It is a plain transfer. ETH supported. The list is
+the control on where the gas fund can go: the contract checks that a
+recipient is listed and nothing else about it.
 
 `depositGasFundETH()` credits ETH sent by the gas manager to the ETH gas
 fund. A plain ETH transfer from the gas manager's address is credited the
-same way. ETH from any other sender, except the DepositPool, is refused.
+same way. ETH from any other sender is refused.
 
 **What the gas manager can reach.** The gas fund, and nothing else.
 ClaimPool executes nothing on the gas manager's behalf: `useGasFund` takes
@@ -461,7 +512,8 @@ it is needed. The role matters whether or not there is a rake to collect.
 | `setGasManager` | Controller |
 | `setApprovedTarget` | Controller |
 | `changeOperator` | Controller |
-| `transferController` | Controller |
+| `transferController` | Controller (nominates; nothing moves yet) |
+| `acceptController` | The nominated address only |
 
 Role administration is separated from role use. The operator is a pure
 execution key: it processes redemptions and nothing else. The controller
@@ -499,18 +551,18 @@ routine hygiene.
 
 Deploys all three contracts and configures their linkages atomically.
 
-`deploySystem(protocolTreasury, gasManager, operator, eulaHash, gasFeeBps, tokens[])`
+`deploySystem(protocolTreasury, gasManager, operator, eulaHash, gasFeeBps, domainName, idSalt, tokens[])`
 
 Execution order:
 
-1. Deploy `SoulBoundToken` with the deployer contract as controller
-2. Deploy `DepositPool` with the deployer contract as controller
+1. Deploy `SoulBoundToken` with the deployer contract as controller and the identifier salt the deployer chose
+2. Deploy `DepositPool` with the deployer contract as controller, the chosen gas fee and the deployment's signing domain name
 3. Deploy `ClaimPool()` (deployer contract holds controller + operator during wiring)
 4. Link: SBT → DepositPool, DepositPool → ClaimPool + Treasury, ClaimPool → DepositPool + Gas Manager
 5. Set EULA hash on SBT
 6. Whitelist provided tokens on DepositPool
 7. Set `operator` on ClaimPool from the parameter
-8. Transfer the controller role on all three contracts to `msg.sender`
+8. Nominate `msg.sender` as controller on all three contracts. It takes each role by calling `acceptController`; until then the roles rest with the deployer contract, which has no function that can use them
 
 ```mermaid
 sequenceDiagram
@@ -521,31 +573,58 @@ sequenceDiagram
     participant C as ClaimPool
     E->>F: deploySystem
     F->>S: deploy, factory holds controller
-    F->>D: deploy with the chosen gas fee, factory holds controller
+    F->>D: deploy with the chosen gas fee and domain name, factory holds controller
     F->>C: deploy, factory holds controller and operator
     F->>S: link DepositPool, set terms hash
     F->>D: link ClaimPool, set treasury, list tokens
     F->>C: link DepositPool, set gas manager
     F->>C: set operator from the parameter
-    F->>S: hand controller to the deploying account
-    F->>D: hand controller to the deploying account
-    F->>C: hand controller to the deploying account
+    F->>S: nominate the caller as controller
+    F->>D: nominate the caller as controller
+    F->>C: nominate the caller as controller
     Note over E,C: one transaction, and any failure reverts all of it
 ```
 
-If any step fails, the entire transaction reverts. No partial deployments.
+If any step fails, the entire transaction reverts with that step's own error. No partial deployments.
 The operator address is set directly to its final value during the atomic
 deploy: the role never transits the deploying EOA, and the operator key
 signs nothing during deployment.
 
 Recommended deployment: use `scripts/Deploy.s.sol`. Its `OneShotDeploy`
-contract creates the factory, calls `deploySystem` and hands all three
-controller roles to the multisig inside the one transaction that creates
-it. The factory never exists unused, and the account that sends the
-transaction never holds a role, so there is nothing to transfer afterwards
-and no window to guard. The script then reads the deployed system back and
-fails unless every role, the treasury, the gas fee, the terms and the token
-list are as asked.
+contract creates the factory, calls `deploySystem`, takes the three
+controller roles and nominates the multisig for each, all inside the one
+transaction that creates it. The factory never exists unused, and the
+account that sends the transaction never holds or is offered a role.
+
+The multisig then takes the roles by calling `acceptController` on each of
+the three contracts, which it can send as one batched transaction. Until
+it does, the roles rest with `OneShotDeploy`, which has no functions: in
+that interval nothing can be administered by anyone, and nothing is at
+risk. An address that cannot act can never take the roles, so a wrong
+`CONTROLLER` costs a fresh deployment and nothing else. Accept before the
+system is put to use.
+
+The script checks its own work before it sends anything: that the system it
+is about to create is linked and carries every role, the treasury, the gas
+fee, the name, the identifier salt, the terms and the token list it was
+given. That check runs
+inside the script, against the same values it read from the environment. It
+proves the code assigns what was asked. It cannot catch a wrong value in
+the environment, because a mistyped controller compared with itself passes,
+and it does not read the mined chain.
+
+So the deployment has a second step, required before any address is
+published. Once the transaction is mined, run the script's `Verify`
+contract with `SBT`, `DEPOSIT_POOL` and `CLAIM_POOL` set to the deployed
+addresses and the other values taken from the record they came from (the
+multisig's own, the signed terms), not copied from the shell that deployed.
+It passes only once the controller has accepted all three roles, which is
+itself the proof that the controller can act on this chain.
+It reads the chain, sends nothing, and reverts unless the three contracts
+are linked to each other and carry exactly those values. The gas fee, the
+name and the identifier salt cannot be changed after deployment, and a
+controller that cannot act cannot be replaced, so this is the moment to
+find a wrong one.
 
 Pass the multisig as `CONTROLLER`. Until execution infrastructure is ready
 it can also be `PROTOCOL_TREASURY`, `GAS_MANAGER` and `OPERATOR`; the
@@ -555,12 +634,13 @@ of keys yet: that is a starting state, not an operating one. Every role
 remains recoverable by the multisig thereafter.
 
 Deploying by hand is still possible: create a `SoulBoundDeployer`, call
-`deploySystem`, then transfer the controller roles. Whoever calls
-`deploySystem` on a factory becomes controller of the system and the
-factory does not check who that is, so do both steps at once and read
-`controller()` on all three contracts before using the addresses.
+`deploySystem`, accept the three roles, then nominate the multisig and
+have it accept. Whoever calls `deploySystem` on a factory is the one
+nominated and the factory does not check who that is, so create the
+factory and call it in one transaction, and read `controller()` on all
+three contracts before using the addresses.
 
-After `deploySystem` the caller holds the controller role on all three contracts, and the operator is whatever address was passed in. With the script the caller is `OneShotDeploy`, which hands the roles to the multisig before the transaction ends.
+After `deploySystem` the caller is nominated controller on all three contracts, and the operator is whatever address was passed in. With the script the caller is `OneShotDeploy`, which accepts and nominates the multisig before the transaction ends.
 
 ---
 
@@ -602,8 +682,9 @@ appoint one. The control is custody. Recommendations for any deployment:
   a separate device and, where possible, in a separate place.
 - Never a single key, and never the same key as the operator or the gas
   manager.
-- Hand the controller roles over from the deploying account to the multisig
-  before the pools take any deposit.
+- Have the multisig accept the controller roles before the pools take any
+  deposit. A handover is a nomination by the current controller and an
+  acceptance by the new one, on each contract.
 - Treat every controller action as a governed change: a new operator, a new
   gas manager, a gas fund recipient, a fee or a token.
 
@@ -644,6 +725,11 @@ The contracts are not upgradeable. There are no proxies and no `delegatecall`. T
 4. Old ClaimPool operator processes remaining redemptions.
 
 This is intentional. Immutable contracts are auditable contracts.
+
+A new contract set deployed with the same identifier salt on the same chain
+gives each address the identifier it had before (section 2), which lets an
+off-chain system carry its records across. Members still mint again and
+accept the terms again.
 
 ---
 
@@ -696,8 +782,39 @@ Never treat an address as codeless because it is, or was, an externally owned ac
 
 ### Recipients with code
 
-For the same reason, an ETH payout can run recipient code. A recipient that reverts or consumes its gas makes that payout fail, and in a batch the whole batch reverts. An operator that admits redemptions off-chain should simulate each ETH payout from the operator address, with the real amount and the gas the batch will give it, before queueing it. Payouts of the supported ERC-20 tokens do not call the recipient.
+For the same reason, an ETH payout can run recipient code. A recipient that reverts makes that payout fail: a single redemption reverts, and a batch skips the item and pays the rest (section 5). A recipient that consumes the gas it is given is different: it can leave a batch without the gas to finish, and the whole transaction then fails. An operator that admits redemptions off-chain should simulate each ETH payout from the operator address, with the real amount and the gas the batch will give it, before queueing it. Payouts of the supported ERC-20 tokens do not call the recipient, but a token can refuse one, a blocklisted address for instance: a batch skips that item too, and the operator settles from the events.
 
+### Checking a redemption before it is queued
+
+The contracts refuse what they can know: the zero address, a pool, a used
+hash. Whether a payout will actually land is knowable only off chain, and
+that is where it is dealt with. The contract's skip of a refused payout in
+a batch is the backstop for what changes between the check and the payout.
+It is not a substitute for the check, and it does nothing about a recipient
+that burns gas.
+
+The reference platform checks every redemption before it is accepted, and
+every batch before it is signed. In outline:
+
+- **Places where funds would be lost.** A recipient that is a token's own
+  contract, a burn address or one of the deployment's own contracts is
+  turned away before the redemption is accepted.
+- **Issuer refusals.** Where a token's issuer can block an address, the
+  recipient is checked against the token itself before the redemption is
+  accepted.
+- **The payout, simulated.** The payout is simulated from the operator's
+  address with the real amount and the gas a batch will give it. A
+  recipient that reverts, or that would consume the gas it is given, is
+  turned away here and never reaches a batch.
+- **The batch, simulated.** The exact batch is simulated before it is
+  signed. If it would fail, the item responsible is found and set aside
+  and the rest go ahead.
+
+A redemption that is turned away has not used its code. A deployment that
+batches redemptions should do the equivalent of all four; one that only
+uses `processRedemption` needs the first three, since a single redemption
+that cannot be delivered reverts and costs the operator its gas. How each
+check is built is the operator's and is not part of this repository.
 ---
 
 ## 10. Assumptions and Known Limits
@@ -715,9 +832,15 @@ design.
   checked off chain.
 - A member's deposit is outside every privileged key and can be withdrawn by
   the member at any time.
-- Validation of a one-time-use code, the derivation of `redemptionHash`, and
-  what happens to a code that is never redeemed are off chain and are not in
-  this repository.
+- Validation of a one-time-use code, the derivation of `redemptionHash`,
+  whether a recipient can actually be paid (section 9), and what happens to
+  a code that is never redeemed are off chain and are not in this
+  repository.
+- A deployment's name and its identifier salt are the deployer's choices and
+  are fixed at deployment. The name is what members sign under (section 4);
+  the salt namespaces their identifiers (section 2). Two deployments given
+  the same salt on one chain give an address the same identifier; nothing
+  on chain reads the identifier.
 
 **Privacy**
 
@@ -728,53 +851,83 @@ design.
   is addressed topside (section 3, Observability).
 - Recipients are not stored in contract state. They are permanent in the
   `Redeemed` event log.
+- A `redemptionHash` is public from the moment it is submitted, paid or
+  not. The operator must derive it so that the code cannot be recovered
+  from it (section 5).
 
 **Tokens and funds**
 
 - Exact-transfer tokens only (section 3). The pools credit the stated
   amount.
-- Tokens or ETH sent to a pool outside its functions are not credited to
-  anyone and cannot be recovered. The contracts refuse the two ways a
-  privileged key could do that by slip: a protocol treasury set to a pool's
-  own address, and a redemption paid to a pool's address.
+- Tokens sent to a pool outside its functions are not credited to anyone
+  and cannot be recovered. Plain ETH is refused by both pools, except from
+  the gas manager to the ClaimPool, where it is credited to the gas fund.
+  The contracts refuse the two ways a privileged key could strand funds by
+  slip: a protocol treasury and a ClaimPool that are the same address, or
+  either pool's own, whichever is set first; and a redemption paid to a
+  pool's address.
+- A gas fund payment is not a third such case. It needs two privileged keys:
+  the controller lists the recipient and the gas manager sends to it. The
+  recipient list is the control, and what is on it is the controller's
+  responsibility. The contract does not second-guess a listed address, a
+  pool's own included; a gas fund payment to a pool would be stranded like
+  any other uncredited transfer, and the most it can strand is the gas fund.
 - The treasury must be able to receive. If it reverts on ETH, or a token
   blocks it, code generation for that asset stops until the controller sets
-  another treasury. Withdrawal is unaffected.
-- `emergencyWithdraw` pays the caller. A member whose address cannot receive
-  ETH, or whom a token blocks, cannot withdraw that asset.
+  another treasury. Withdrawal is unaffected, and nothing is sent to the
+  treasury when the protocol fee is zero.
+- A token whose issuer blocks a pool's own address stops withdrawals and
+  redemptions in that token. That is a property of holding such a token,
+  not of this code.
+- `emergencyWithdraw` pays the caller and nobody else: only the address
+  that put a deposit in can take it out. A member whose address cannot
+  receive ETH, or whom a token blocks, cannot withdraw that asset.
 - A monitor comparing a pool's holdings with its books should alarm on
-  holdings below the books, not on inequality: anyone can send a pool more.
+  holdings below the books, not on inequality: anyone can send a pool more
+  tokens.
 
 **Administration**
 
-- The controller role moves in one step on all three contracts. A transfer
-  to an address that cannot act ends administration of that contract for
-  good. Verify the new controller can transact on the chain first. Operator
-  rotation is one step by design and is recoverable by the controller
-  (section 5).
+- The controller role moves in two steps on all three contracts: the
+  controller nominates, and the nominee accepts from its own address. An
+  address that cannot act can never take the role, and a wrong nomination
+  is replaced by another. Operator rotation is one step by design and is
+  recoverable by the controller (section 5).
+- The three controller slots move separately. A handover that is accepted
+  on two and not on the ClaimPool leaves the old key able to appoint the
+  operator and the gas manager. Accept on all three and read all three.
+- A system deployed with a controller that never accepts cannot be
+  administered by anyone: the roles rest with a contract that has no
+  functions. Members can still withdraw. Deploy again.
 - The gas fund recipient list is a mapping. To list standing approvals,
-  replay `TargetWhitelisted` events.
+  replay `TargetWhitelisted` events. Rotating the operator or the gas
+  manager does not touch it: an address that was listed stays listed until
+  the controller removes it.
 - A fee change applies to every code generated after it. The attestation
   does not carry the rate; a member's bound is `maxTotal` (section 3), which
   only protects a caller that passes a real figure.
-- A batch redemption skips bad items and never reverts for one (section 5).
-  Settle against the per-item events.
+- A batch redemption skips bad items, refused payouts included, and never
+  reverts for one. It is still held to the redemption balance as a whole
+  (section 5). Settle against the per-item events.
 - The deployer's stored treasury and gas manager, and what
   `getDeploymentInfo` reports from them, are snapshots from deployment. They
-  go stale when the controller changes either.
-- Deploy in one transaction, with `scripts/Deploy.s.sol` (section 6).
-  Whoever calls `deploySystem` on a factory becomes controller of the
+  go stale when the controller changes either. Its `isLinked` flag reads
+  the live contracts.
+- Deploy in one transaction, with `scripts/Deploy.s.sol`, and verify the
+  mined system with its `Verify` contract before publishing an address
+  (section 6).
+  Whoever calls `deploySystem` on a factory is nominated controller of the
   system, and the factory does not check who that is.
 - EIP-712 domain separators are fixed at construction. After a change of
   chain id, signatures for the new id fail closed.
 
 **Assurance**
 
-- `test/` holds the tests published with this repository: 76, covering
+- `test/` holds the tests published with this repository: 77, covering
   every access gate with each role in different hands, redemption and
   double-spend, failure and ordering, the gas fund, fees, signatures,
-  withdrawal, the events, the deployed end state, and invariants over
-  random sequences of actions. They run on every push. The reference platform's wider
-  internal suite is not published (TESTING.md).
+  withdrawal, deployment, and invariants over random sequences of actions.
+  They run on every push. The reference platform's wider internal suite is
+  not published (TESTING.md).
 - The compiler is pinned to 0.8.19 in the sources and in `foundry.toml`.
 
