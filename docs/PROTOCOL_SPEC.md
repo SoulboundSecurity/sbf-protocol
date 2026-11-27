@@ -621,7 +621,10 @@ multisig's own, the signed terms), not copied from the shell that deployed.
 It passes only once the controller has accepted all three roles, which is
 itself the proof that the controller can act on this chain.
 It reads the chain, sends nothing, and reverts unless the three contracts
-are linked to each other and carry exactly those values. The gas fee, the
+are linked to each other and carry those values. For tokens it confirms
+that each one named is listed and does not look for others, and it reads
+the three addresses it is given, so take those from the deployment
+transaction itself. The gas fee, the
 name and the identifier salt cannot be changed after deployment, and a
 controller that cannot act cannot be replaced, so this is the moment to
 find a wrong one.

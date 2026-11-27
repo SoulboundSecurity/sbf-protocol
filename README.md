@@ -234,8 +234,10 @@ forge script scripts/Deploy.s.sol --tc Verify --rpc-url $RPC_URL
 ```
 
 It reads the chain, sends nothing, and fails unless the three contracts
-are linked to each other, carry exactly those values, and the controller
-has accepted all three roles. The sequence, and
+are linked to each other, carry those values, and the controller has
+accepted all three roles. For tokens it confirms that each one you named is
+listed; it does not look for others. It reads the three addresses you give
+it, so take those from the deployment transaction itself. The sequence, and
 deploying by hand, are in
 [§6 SoulBoundDeployer](docs/PROTOCOL_SPEC.md#6-soulbounddeployer).
 
@@ -264,7 +266,7 @@ See [TESTING.md](TESTING.md) for full test coverage documentation and contributi
 | September 2026 | Architecture-level protocol security review | Published as [Where Privacy Actually Lives](https://blog.soulbound.finance/p/where-privacy-actually-lives) |
 | October 2026 | Full-stack data-flow architecture review (internal): user, money, and points paths traced end to end across the reference platform and protocol, with trust-boundary and key-custody analysis; protocol reviewed at [`cb13cf2`](https://github.com/SoulboundSecurity/sbf-protocol/commit/cb13cf2) | Technical companion published as [Soulbound Finance: Security and Privacy](https://blog.soulbound.finance/p/soulbound-finance-security-and-privacy); `ClaimPool` role administration moved to a dedicated controller role. Full record in [`audits/2026-10-11-internal-role-administration.md`](audits/2026-10-11-internal-role-administration.md) |
 | October 2026 | Zero-semantics review (internal): every on-chain default, zero, and absent value checked against the vulnerability class in [When Zero Meant Trusted](https://blog.soulbound.finance/p/when-zero-meant-trusted-how-a-default) | No findings; deliberate zero-sentinels documented with their boundaries. Full record in [`audits/2026-10-13-zero-semantics-review.md`](audits/2026-10-13-zero-semantics-review.md) |
-| November 2026 | **Audit on sbs-engage** of the whole repository at [`ec55584`](https://github.com/SoulboundSecurity/sbf-protocol/commit/ec55584), reading this repository only, with the design as the specification states it ([`sbf-protocol-agpl3-lic_review.pdf`](audits/sbf-protocol-agpl3-lic_review.pdf), [`sbf-protocol-agpl3-lic_review.md`](audits/sbf-protocol-agpl3-lic_review.md)) | No Critical or High. Three raised: one ruled Informational, two Low fixed in 1.1.0, all listed below |
+| November 2026 | **Audit on sbs-engage** of the whole repository at [`ec55584`](https://github.com/SoulboundSecurity/sbf-protocol/commit/ec55584), reading this repository only, with the design as the specification states it ([`sbf-protocol-agpl3-lic_review.pdf`](audits/sbf-protocol-agpl3-lic_review.pdf), [`sbf-protocol-agpl3-lic_review.md`](audits/sbf-protocol-agpl3-lic_review.md)) | No Critical or High. Three raised: one ruled Informational, two Low fixed in 1.1.0 and closed on retest. Nothing open |
 
 Gakarot subsequently joined Soulbound Security as Director of Blockchain Security; later reviews are internal. Further independent third-party assurance will follow alongside our wider certification programme.
 
@@ -285,18 +287,23 @@ was done with each:
 | ID | Finding | Severity | Disposition |
 | --- | --- | --- | --- |
 | M-1 | The gas fund's recipient list accepts either pool, so a gas fund payment sent to a pool is stranded: no function can move it | Raised as Medium | Informational, by the owner's ruling, and no contract change. It takes two privileged keys making the same mistake: the controller lists a pool and the gas manager then pays it. The recipient list is the control, no member or outside input reaches the path, and the most it can strand is the gas fund. Stated in [§5 Gas Fund](docs/PROTOCOL_SPEC.md#gas-fund) and [§10](docs/PROTOCOL_SPEC.md#10-assumptions-and-known-limits); the keys are described in [§7](docs/PROTOCOL_SPEC.md#7-role-and-trust-model). The report prints the ruling beside the finding |
-| L-1 | The deployment script's check runs before the transaction is sent and compares the result with the inputs it was given, where the documents describe it as reading the deployed system back | Low | Fixed in 1.1.0. The documents and the script now say what the check is, and `scripts/Deploy.s.sol` has a `Verify` contract that reads the mined system from the chain and fails unless it is linked and carries the expected values. The controller role is also now taken by acceptance, so an address that cannot act can never hold it. See [Deployment](#deployment) |
-| L-2 | A batch of ERC-20 payouts reverts as a whole when the token refuses one recipient, where the documents say a batch never reverts for one bad item | Low | Fixed in 1.1.0. A batch now skips a payout that is refused, by a token or by a recipient that rejects ETH, leaves that item's hash unused and its amount in the redemption balance, and pays the rest. See [§5 Batch Redemption](docs/PROTOCOL_SPEC.md#batch-redemption) |
+| L-1 | The deployment script's check runs before the transaction is sent and compares the result with the inputs it was given, where the documents describe it as reading the deployed system back | Low | Fixed in 1.1.0 (`85e156f`) and closed on retest. The documents and the script now say what the check is, and `scripts/Deploy.s.sol` has a `Verify` contract that reads the mined system from the chain and fails unless it is linked and carries the expected values. The controller role is also now taken by acceptance, so an address that cannot act can never hold it. See [Deployment](#deployment) |
+| L-2 | A batch of ERC-20 payouts reverts as a whole when the token refuses one recipient, where the documents say a batch never reverts for one bad item | Low | Fixed in 1.1.0 (`85e156f`) and closed on retest. A batch now skips a payout that is refused, by a token or by a recipient that rejects ETH, leaves that item's hash unused and its amount in the redemption balance, and pays the rest. See [§5 Batch Redemption](docs/PROTOCOL_SPEC.md#batch-redemption) |
 
-The audit was one sbs-engage run:
+The audit and its retest were sbs-engage runs, both on 2026-11-27:
 
 | sbs-engage run | Revision | Read | Result |
 | --- | --- | --- | --- |
 | Audit | `ec55584` | The whole repository, in eight sections | Three findings: one Medium, two Low |
+| Retest 1 | `85e156f` | L-1 and L-2 | Both closed. M-1 carried as accepted on the owner's ruling. Nothing open |
 
 `sbf-protocol-agpl3-lic_review.pdf` and `sbf-protocol-agpl3-lic_review.md`
-are the harness's report and record of that run, which read the source
-before 1.1.0.
+are the harness's report and record after the last of these, under the
+filenames it gives them: nothing open, with the record of each closure,
+what the retest noted as left over, and the owner's ruling printed beside
+M-1. A retest re-reads the findings, not the whole repository, so the
+record's list of observations below the reporting bar is the audit's, made
+at `ec55584`; 1.1.0 has since dealt with many of them.
 
 Entries in `audits/` are dated records and are not edited. The May and
 October 2026 entries describe the source as it was then: a

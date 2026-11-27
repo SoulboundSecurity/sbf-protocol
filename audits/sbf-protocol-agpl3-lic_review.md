@@ -2,31 +2,32 @@
 
 Soulbound Security Ltd. 27 November 2026. Public.
 
-Reviewed: `sbf-protocol` at `ec555845dd10` (23 tracked files).
+Reviewed: `sbf-protocol` at `85e156f20ba9` (26 tracked files).
+Follow-up to run `20261127-2014-ec55584`.
 
-**1 Medium, 2 Low across 8 sections. Overall: Hardening.**
+**no findings that count across 8 sections. Overall: Holds up.**
 
 ## Scope and method
 
-- SBF Protocol is four immutable contracts with tests, one deployment script and documents; there is no backend or frontend, and no proxy or upgrade path.
-- Members hold a non-transferable identity token, deposit funds and sign their own purpose attestation to turn a deposit into a redeemable balance, after which an operator key pays any address, with codes handled off chain.
-- The review followed every value path, role gate, key, input boundary, privacy claim, deployment step and failure ordering, examined by role: member, operator, gas manager, controller and deployer.
-- Exposure sits on three planes: the public, who can join as members; privileged keys held by the operating company; and the deployer, who runs a single-transaction deployment.
-- An attacker wants the operator key first, then the controller key, then any flaw that credits a balance no deposit backs, traps a member's funds or leaves a role with the wrong holder.
-- Out of scope are off-chain code generation, operator key custody and any off-chain recipient data, because none of it is in this repository.
-- The owner's design rulings on trusted keys, public amounts and batch skipping were treated as the design, and the live contracts predate the role revision, so only the code under review was assessed.
+- The system is four immutable contracts with tests, one deployment script and documents, with no backend, frontend or upgrade path, deployed to the chain in a single transaction.
+- The review followed every value-moving path: member deposit, code generation with its fee split, crediting of the redemption pool, single and batch redemption, member exit and the gas fund.
+- It compared every role gate for the member, the operator, the gas manager and the controller, and checked that no role reaches another role's balance.
+- Exposure sits with three high-trust keys, namely the operator, the gas manager and the controller, plus every member, since membership is open to any address; nothing else is exposed.
+- An attacker would want the operator key for the redemption balance, the controller key to appoint its own roles, or a flaw that credits a balance no deposit backs.
+- The retest re-read the code behind the two earlier findings, and the other findings stand as reported at the baseline.
+- Out of scope, because the repository holds no such code: the off-chain operator service, custody of its key, and the live deployment on the public network, which pre-dates the current role design.
 
-We reviewed SBF Protocol, a set of four immutable contracts that let members deposit funds and have an operator pay out redemptions, covering every path that moves value, every role check, key custody, inputs, privacy, deployment and failure handling. The overall band is Hardening. The value paths hold: no way was found to overdraw the books, trap or mis-debit a member, or pay one redemption twice. The finding with most weight is one Medium: the gas fund can be sent to either pool, where the money is stranded for good. Two Low findings follow: a batch of token payouts fails in full if one recipient is refused, and the deployment check is described as stronger than it is. Tests also cannot catch many of these controls being weakened. Fix the Medium first, then add tests for role separation and failure handling.
+Soulbound Security retested its review of SBF Protocol, four immutable contracts that hold member deposits, a redemption balance and a gas fund, across eight sections. Overall: Holds up. Both findings reported at the baseline are now closed, none remain open, and the changed code was re-read. The deployment documents now say the script's check runs before the transaction is sent, and a required step reads the mined chain. A batch of token payouts now skips a recipient the token refuses and pays the rest. The owner accepted one limit as Informational: a gas fund payment sent to a pool is stranded, and only two trusted keys erring together can cause it. Custody of the operator key and the off-chain handling of redemption codes could not be established from this repository, so confirm them separately. First, run the post-mining check on every deployment.
 
 | Section | Band | Critical | High | Medium | Low | Info |
 | --- | --- | --- | --- | --- | --- | --- |
 | Crown Jewels | Holds up | 0 | 0 | 0 | 0 | 0 |
 | Identity and access | Holds up | 0 | 0 | 0 | 0 | 0 |
 | Secrets and signing | Holds up | 0 | 0 | 0 | 0 | 0 |
-| Inputs and boundaries | Hardening | 0 | 0 | 1 | 0 | 0 |
+| Inputs and boundaries | Holds up | 0 | 0 | 0 | 0 | 0 |
 | Data and privacy | Holds up | 0 | 0 | 0 | 0 | 0 |
-| Build, deploy and dependencies | Holds up | 0 | 0 | 0 | 1 | 0 |
-| Resilience and operations | Holds up | 0 | 0 | 0 | 1 | 0 |
+| Build, deploy and dependencies | Holds up | 0 | 0 | 0 | 0 | 0 |
+| Resilience and operations | Holds up | 0 | 0 | 0 | 0 | 0 |
 | Review record and process | Holds up | 0 | 0 | 0 | 0 | 0 |
 
 ## Progression
@@ -34,86 +35,12 @@ We reviewed SBF Protocol, a set of four immutable contracts that let members dep
 | Date | Commit | Band | Critical | High | Medium | Low | Info | Since prior |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-11-27 | ec55584 | Hardening | 0 | 0 | 1 | 2 | 0 | baseline |
+| 2026-11-27 | 85e156f | Holds up | 0 | 0 | 0 | 0 | 0 | 2 closed, 0 persist, 0 new |
 
 ## Findings and dispositions
 
 | ID | Finding | Severity | Section | Disposition |
 | --- | --- | --- | --- | --- |
-| M-1 | Gas fund recipients are not checked against the pools, so a gas fund payment to a pool is stranded | Medium | Inputs and boundaries | confirmed |
-| L-1 | The documents present the script's pre-broadcast read-back as post-deployment verification, so a reader skips the independent on-chain check | Low | Build, deploy and dependencies | confirmed |
-| L-2 | A batch of ERC-20 payouts reverts in full when the token refuses one recipient, and the documents say no pre-check is needed for tokens | Low | Resilience and operations | confirmed |
-
-## Inputs and boundaries
-
-Input validation at the member, operator, gas manager, controller and deployer boundaries is sound in the code as shipped. Every caller-gated function denies while its role or link is unset, malformed signatures and out-of-range tiers fail closed, fee caps hold at construction and in the setter, batch size and shape are bounded, and token calls to an address without code revert. No path was found by which an outsider or a member credits a balance, bypasses a gate or chooses an identifier. Three things remain. First, the stranded-funds guards cover the treasury and redemptions but not the gas fund recipient list, so a pool can be approved and paid from the gas fund. Second, the treasury guard depends on the order of wiring and is not mirrored where the pool link is set; this is closed in a script deployment and open only when wired by hand. Third, the published tests exercise few of the input guards: most zero-value, unsupported-token, unset-configuration and signature-shape checks can be deleted without a test failing.
-
-### M-1 · Gas fund recipients are not checked against the pools, so a gas fund payment to a pool is stranded
-
-**Medium** · hardening · traced · `src/ClaimPool.sol:371` · PROT-0001 · A3
-
-Who sees this: privileged. Flows: Gas fund cycle.
-
-Who notices: The controller and the gas manager, by slip; the deployment's gas fund is harmed
-
-setApprovedTarget rejects only the zero address (src/ClaimPool.sol:371-375). useGasFund checks non-zero target, non-zero amount, approvedTargets[target] and gasFundBalance[token] (src/ClaimPool.sol:277-280), debits gasFundBalance (src/ClaimPool.sol:282) and calls _transfer (src/ClaimPool.sol:284). With target = DepositPool and token = ETH, the ETH lands in DepositPool.receive, which credits nobody (src/DepositPool.sol:615). With target = DepositPool or ClaimPool and an ERC-20, the token transfer succeeds (a self-transfer in the ClaimPool case) and the amount is credited to no balance in either pool. With target = ClaimPool and ETH, ClaimPool.receive reverts because the sender is neither the gas manager nor the DepositPool (src/ClaimPool.sol:413-420), so that one case fails closed.
-
-**Impact.** The gas fund counter is reduced while the value sits in a pool where no function can move it. Neither pool has a sweep, so the amount is unrecoverable. The redemption path and the treasury setter both refuse a pool for this reason (src/ClaimPool.sol:170, src/ClaimPool.sol:296-298, src/DepositPool.sol:437); the gas fund exit is the remaining privileged path with the same outcome and no guard.
-
-**Suggested change.** In setApprovedTarget, revert InvalidAddress when approved is true and target is address(this) or depositPool; or apply _payable(target) in useGasFund.
-
-**Closed when.** Closed when useGasFund reverts for target equal to the ClaimPool and to the DepositPool, for ETH and for an ERC-20, with a test for each.
-
-**Hardening (optional).** State the gas fund path beside the two guarded paths in the spec's Tokens and funds list (docs/PROTOCOL_SPEC.md:736-739).
-
-Claims: CL-65, CL-66
-
-## Build, deploy and dependencies
-
-The route from repository to chain is short and mostly sound. The one-transaction deployment hands all three administrative roles to the named address and leaves nothing with the sender, the helper or the factory; the factory validates its role and terms inputs, reverts as a whole on any failure and deploys once. There are no external dependencies, no proxy, no delegatecall and the compiler is pinned. The weaknesses are in assurance, not in the deployed logic. The deployment script's check is described as a read-back of the deployed system, but it runs inside the script's own execution and compares the result with the same environment values it was given, so it cannot detect a wrong input and does not read the mined chain. The identifier salt ships as a placeholder; the documents disagree on whether replacing it is required, the deployment instructions omit the step and nothing checks it. No automated gate runs the tests or checks the security rules before a deployment, and the script's own checks and the factory's failure paths have no test.
-
-### L-1 · The documents present the script's pre-broadcast read-back as post-deployment verification, so a reader skips the independent on-chain check
-
-**Low** · claim · traced · `scripts/Deploy.s.sol:95` · PROT-0002 · A3
-
-Who sees this: local. Flows: Deployment, Role appointment and rotation.
-
-Who notices: A deployer who makes a mistake in an environment input, or who relies on the script's success as proof of the on-chain state; members and the operating company are harmed
-
-scripts/Deploy.s.sol:78-84 reads the seven inputs from the environment. :86-88 records one creation of OneShotDeploy between startBroadcast and stopBroadcast. :90-106 then reads the three contracts and compares each value with the same local variables read at :78-84. All of run() is one script execution: the comparisons at :95-106 are evaluated against the state produced by that execution, and forge sends the recorded transaction only after run() returns. No line of the script executes after the transaction is mined. Because OneShotDeploy's constructor (:36-52) and deploySystem (src/SoulBoundDeployer.sol:77-141) are deterministic in their arguments, each comparison can only fail if the contract code is wrong, never if an input is wrong: a mistyped CONTROLLER is compared with itself and passes. README.md:206-209 says the script 'reads the deployed system back and fails unless every role, the treasury, the gas fee, the terms and the token list are as asked'; docs/PROTOCOL_SPEC.md:546-548 says the same; scripts/Deploy.s.sol:58-60 says it 'refuses to report success unless the system is in the state that was asked for'.
-
-**Impact.** A reader who takes those sentences at their word skips the independent on-chain check of controller(), operator(), gasManager(), protocolTreasury() and GAS_FEE_BPS() after mining. A wrong controller address (for example a multisig address that exists on another chain but not on the target chain) then goes live as the holder of all three controller roles: nobody can rotate the operator, appoint a gas manager or approve gas fund recipients, and the gas fee, being immutable (src/DepositPool.sol:73,180), cannot be corrected. The script reports success in every such case.
-
-**Suggested change.** State in README.md, the spec section 6 and the script's NatSpec that the check runs before broadcast and proves only that the code assigns what the environment asked for; add a documented post-mining step that reads controller() on all three contracts, operator(), gasManager(), protocolTreasury() and GAS_FEE_BPS() from the chain and compares them with values taken from an independent source (the multisig's own record), before any address is published.
-
-**Closed when.** Closed when README.md Deployment and spec section 6 no longer describe the in-script check as a read of the deployed system, and the repository contains a post-mining verification step (a script or cast commands that take the deployed addresses and expected values as arguments) that the deployment instructions require.
-
-**Hardening (optional).** Have Deploy.run refuse a CONTROLLER with no code on the target chain unless an explicit override is set, and print every input for confirmation before broadcast.
-
-Claims: CL-136, CL-98
-
-## Resilience and operations
-
-The ordering of effects and external calls is sound on every path that moves value. Each balance, hash mark and counter that gates a payment is settled before the treasury, the recipient or the withdrawing member can run code, and no re-entry path found gives a caller more than it already had. The member exit does not depend on the treasury, the redemption pool, the token list or any privileged key. Three things do not hold up. A batch of token payouts reverts as a whole when the token refuses one recipient, which is the outcome the batch design exists to prevent and is not among the stated limits; the document next to it tells the operator that token payouts need no pre-check. The published tests cannot fail for any of the failure and ordering behaviour in this section: there is no refusing token, no reverting or re-entering recipient or treasury, no duplicate hash case, and no assertion on the settlement events on the two pools. Nothing in the repository runs in the background, retries or rate limits; the only load bound is the fixed batch size.
-
-### L-2 · A batch of ERC-20 payouts reverts in full when the token refuses one recipient, and the documents say no pre-check is needed for tokens
-
-**Low** · adversarial · traced · `src/ClaimPool.sol:233` · PROT-0003 · C2
-
-Who sees this: user. Flows: Deposit to code to redeem to settle.
-
-Who notices: A code holder who names a recipient the token will refuse (for example an address on a stablecoin blocklist). Harmed: the other recipients in the batch, up to 49, and the operator, who pays for the reverted transaction.
-
-batchProcessRedemptions (src/ClaimPool.sol:192) filters items at :210 and :220 by used hash, zero amount and _payable only (:296-298: zero address and the two pools). A refused recipient passes all three. The loop marks the hash and debits the balance (:225-226) and calls _transfer (:233). _transfer calls IERC20Send(token).transfer (:305); a token that reverts propagates the revert, and one that returns false hits revert TransferFailed (:306). There is no try/catch, so the whole transaction reverts, including every payout already made in the loop. The same item reverts every later batch that contains it until the operator removes it by hand.
-
-**Impact.** Batch redemption for that token stops for as long as the refused item stays in the queue: no recipient in the batch is paid and the operator loses the gas of each attempt. No funds are lost and processRedemption for the other items still works. The owner's stated requirement is that one bad redemption must not hold up the others (docs/PROTOCOL_SPEC.md:405); the code keeps that for three item conditions and not for a refused transfer. The ETH case is a stated limit with a simulation instruction (docs/PROTOCOL_SPEC.md:699); the token case is not stated, and the last sentence of that paragraph reads as saying token payouts need no pre-check.
-
-**Suggested change.** In the batch path only, treat a failed ERC-20 transfer as a skipped item: call the token inside try/catch, and on a revert or a false return restore the item's hash mark and balance debit, emit nothing for it and continue. This follows the owner's skip ruling and does not make a batch revert on an item. If the owner prefers the revert, the alternative closure is to state the limit in spec section 9 and section 10 and extend the simulation instruction to token payouts.
-
-**Closed when.** Closed when a test with a token that refuses one recipient shows a batch of three paying the other two, leaving the refused item's hash unused and the redemption balance reduced by the two paid amounts only; or, on the document route, when spec section 9 says a token-side refusal reverts the batch and instructs simulation of token payouts.
-
-**Hardening (optional).** Emit a per-item skip event so an operator need not infer skips from missing Redeemed events. Apply the same skip to a failed ETH payout, with a gas stipend cap per item so a gas-burning recipient cannot exhaust the batch.
-
-Claims: CL-72, CL-133, CL-104, CL-145
 
 ## Observations
 
@@ -417,14 +344,14 @@ A reviewer's note about code another lens owns. Shown to the merge; listed here 
 | CL-62 | A member's deposit moves only on that member's own transaction; it is outside all three privileged keys. [absolute] | PROTOCOL_SPEC.md, Where the money sits; 7. Role and Trust Model | no finding |
 | CL-63 | emergencyWithdraw returns the caller's full balance, no fees, no token whitelist check, works for delisted tokens, and needs no one's cooperation. [absolute] | PROTOCOL_SPEC.md, Emergency Withdrawal; How a transfer works | no finding |
 | CL-64 | The redemption balance moves only on the operator's transaction. [absolute] | PROTOCOL_SPEC.md, Where the money sits | no finding |
-| CL-65 | The gas fund moves only on the gas manager's transaction, and only to an address the controller has approved. [absolute] | PROTOCOL_SPEC.md, Where the money sits; Gas Fund | see M-1 |
-| CL-66 | useGasFund is gas-manager only, target must be on the controller's list, amount cannot exceed gasFundBalance[token], and it is a plain transfer with no call data and no allowance. | PROTOCOL_SPEC.md, Gas Fund | see M-1 |
+| CL-65 | The gas fund moves only on the gas manager's transaction, and only to an address the controller has approved. [absolute] | PROTOCOL_SPEC.md, Where the money sits; Gas Fund | no finding |
+| CL-66 | useGasFund is gas-manager only, target must be on the controller's list, amount cannot exceed gasFundBalance[token], and it is a plain transfer with no call data and no allowance. | PROTOCOL_SPEC.md, Gas Fund | no finding |
 | CL-67 | The gas manager can reach the gas fund and nothing else; ClaimPool executes nothing on its behalf. [absolute] | PROTOCOL_SPEC.md, Gas Fund; 7. Role and Trust Model | no finding |
 | CL-68 | ClaimPool receives redemption funds and gas fees exclusively from DepositPool via receiveFunds/receiveFundsETH (plus ETH from the gas manager); ETH from any other sender is refused. [absolute] | PROTOCOL_SPEC.md, Fund Reception; Gas Fund | no finding |
 | CL-69 | processRedemption is operator-only and refuses the zero address and either pool as recipient. | PROTOCOL_SPEC.md, Redemption | no finding |
 | CL-70 | Each redemptionHash is paid once; processed hashes are rejected (double-spend prevention) and the amount is deducted from redemptionBalance. | PROTOCOL_SPEC.md, Redemption | no finding |
 | CL-71 | Recipient address is not stored in any persistent mapping; it is only in the Redeemed event. [absolute] | PROTOCOL_SPEC.md, Redemption; Assumptions (Privacy) | no finding |
-| CL-72 | A batch never reverts for one bad item; it skips items with a used hash, zero amount, or zero or pool recipient, without an event and leaving the hash unused. [absolute] | PROTOCOL_SPEC.md, Batch Redemption | see L-2 |
+| CL-72 | A batch never reverts for one bad item; it skips items with a used hash, zero amount, or zero or pool recipient, without an event and leaving the hash unused. [absolute] | PROTOCOL_SPEC.md, Batch Redemption | no finding |
 | CL-73 | Maximum batch size is 50, set at construction, with no setter. | PROTOCOL_SPEC.md, Batch Redemption | no finding |
 | CL-74 | DepositPool and ClaimPool follow checks-effects-interactions; balances are settled before the external call. | PROTOCOL_SPEC.md, Why this is no longer optional: EIP-7702 | no finding |
 | CL-75 | No log changes contract state, and no funds can be taken from DepositPool or ClaimPool through forged logs. [absolute] | PROTOCOL_SPEC.md, Why this is no longer optional: EIP-7702 | no finding |
@@ -450,13 +377,13 @@ A reviewer's note about code another lens owns. Shown to the merge; listed here 
 | CL-95 | The contracts are not upgradeable: no proxies and no delegatecall. [absolute] | PROTOCOL_SPEC.md, 8. Upgrade Path | no finding |
 | CL-96 | deploySystem deploys and links all three contracts atomically in one transaction; any failure reverts all of it, with no partial deployments. [absolute] | PROTOCOL_SPEC.md, 6. SoulBoundDeployer | no finding |
 | CL-97 | deploySystem transfers the controller role on all three contracts to msg.sender and sets the operator directly to the passed address, never transiting the deploying EOA. | PROTOCOL_SPEC.md, 6. SoulBoundDeployer | no finding |
-| CL-98 | scripts/Deploy.s.sol uses OneShotDeploy to hand all three controller roles to the multisig in the creating transaction and fails unless roles, treasury, gas fee, terms and token list match what was asked. | PROTOCOL_SPEC.md, 6. SoulBoundDeployer | see L-1 |
+| CL-98 | scripts/Deploy.s.sol uses OneShotDeploy to hand all three controller roles to the multisig in the creating transaction and fails unless roles, treasury, gas fee, terms and token list match what was asked. | PROTOCOL_SPEC.md, 6. SoulBoundDeployer | no finding |
 | CL-99 | The deployer's stored treasury and gas manager, and what getDeploymentInfo reports, are deployment snapshots that go stale after controller changes. | PROTOCOL_SPEC.md, Assumptions and Known Limits (Administration) | no finding |
 | CL-100 | The compiler is pinned to 0.8.19 in the sources and in foundry.toml. | PROTOCOL_SPEC.md, Assumptions and Known Limits (Assurance) | no finding |
 | CL-101 | test/ holds 41 published tests covering every access gate, redemption and double-spend, the gas fund, fees, withdrawal and the deployed end state. [absolute] | PROTOCOL_SPEC.md, Assumptions and Known Limits (Assurance) | no finding |
 | CL-102 | Amounts, member addresses, balances (getBalance), commitments, accepted terms hash and join time are public; soulboundId is a public hash. | PROTOCOL_SPEC.md, Assumptions and Known Limits (Privacy); ZKP Commitment | no finding |
 | CL-103 | Tokens or ETH sent to a pool outside its functions are not credited to anyone and cannot be recovered. | PROTOCOL_SPEC.md, Assumptions and Known Limits (Tokens and funds) | no finding |
-| CL-104 | emergencyWithdraw pays ETH by a call to the caller's own address; ETH payouts to recipients can run recipient code, while supported ERC-20 payouts do not call the recipient. | PROTOCOL_SPEC.md, Emergency Withdrawal; Recipients with code | see L-2 |
+| CL-104 | emergencyWithdraw pays ETH by a call to the caller's own address; ETH payouts to recipients can run recipient code, while supported ERC-20 payouts do not call the recipient. | PROTOCOL_SPEC.md, Emergency Withdrawal; Recipients with code | no finding |
 | CL-105 | If the treasury reverts on ETH or a token blocks it, code generation for that asset stops, but withdrawal is unaffected. | PROTOCOL_SPEC.md, Assumptions and Known Limits (Tokens and funds) | no finding |
 | CL-106 | OTUGenerated records member, token, amount, fees, tier and the member's nonce after the increment. | PROTOCOL_SPEC.md, Where the Record Lives | no finding |
 | CL-107 | The license is AGPL-3.0. | PROTOCOL_SPEC.md, 1. SBF Protocol Specification | no finding |
@@ -485,10 +412,10 @@ A reviewer's note about code another lens owns. Shown to the merge; listed here 
 | CL-130 | The pools credit the amount a transfer states, not the amount that arrives; addToken does not check for fee-on-transfer or rebasing tokens. | README.md, section 10: Gotchas | no finding |
 | CL-131 | A code's face value is visible on chain when it is generated and when it is redeemed. | README.md, section 10: Gotchas, Amounts are public | no finding |
 | CL-132 | Redemptions are released on the word of an off-chain operator through processRedemption. | README.md, section 4: How a transfer works; section 8: ClaimPool | no finding |
-| CL-133 | A batch skips a bad item and never reverts for one; settle against the per-item events. [absolute] | README.md, section 17: Deployment, Redemption: single or batch | see L-2 |
+| CL-133 | A batch skips a bad item and never reverts for one; settle against the per-item events. [absolute] | README.md, section 17: Deployment, Redemption: single or batch | no finding |
 | CL-134 | The deploy script deploys the whole system in one transaction and hands the controller roles straight to the named address, so the sending account never holds one. [absolute] | README.md, section 17: Deployment | no finding |
 | CL-135 | The deploy script never reads a private key. [absolute] | README.md, section 17: Deployment | no finding |
-| CL-136 | The deploy script reads the deployed system back and fails unless every role, the treasury, the gas fee, the terms and the token list are as asked. [absolute] | README.md, section 17: Deployment | see L-1 |
+| CL-136 | The deploy script reads the deployed system back and fails unless every role, the treasury, the gas fee, the terms and the token list are as asked. [absolute] | README.md, section 17: Deployment | no finding |
 | CL-137 | SoulBoundDeployer performs atomic deploy and link in a single transaction. | README.md, section 3: Architecture | no finding |
 | CL-138 | Any off-chain component that reads this protocol's receipts must verify the emitter of every event it acts on, since a member transaction can carry logs the protocol did not write. [absolute] | README.md, section 21: Responsible disclosure log | no finding |
 | CL-139 | May 2026 independent third-party review produced two findings, both fixed in commit c4d7787. | README.md, section 20: Review history | no finding |
@@ -497,7 +424,7 @@ A reviewer's note about code another lens owns. Shown to the merge; listed here 
 | CL-142 | Redemption: pays once and only once [absolute] | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol | no finding |
 | CL-143 | the redemption balance is the ceiling and the gas fund is not part of it | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Redemption | no finding |
 | CL-144 | Redemption is never paid to the zero address or to a pool [absolute] | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Redemption | no finding |
-| CL-145 | Batch: pays the good items and skips the bad ones without reverting, leaving a skipped item's hash unused | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Batch | see L-2 |
+| CL-145 | Batch: pays the good items and skips the bad ones without reverting, leaving a skipped item's hash unused | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Batch | no finding |
 | CL-146 | Batch: bounded in size and shape | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Batch | no finding |
 | CL-147 | Gas fund: sent to an approved recipient; only approved recipients are reachable [absolute] | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Gas fund | no finding |
 | CL-148 | the gas fund is the ceiling however much the pool holds | TESTING.md, Section 2: Tests in this repository, ClaimPool.t.sol, Gas fund | no finding |
@@ -529,6 +456,33 @@ A reviewer's note about code another lens owns. Shown to the merge; listed here 
 
 ## Verdict
 
-1 Medium, 2 Low across 8 sections. Overall: Hardening.
+no findings that count across 8 sections. Overall: Holds up.
 
-Findings reflect the codebase at sbf-protocol ec55584 and were not validated against a running system.
+Findings reflect the codebase at sbf-protocol 85e156f and were not validated against a running system.
+
+## Remediation record
+
+Findings closed at each run, oldest first. A finding still open is above and is not repeated here.
+
+### 2026-11-27 (85e156f), since ec55584
+
+| Finding | Was | What it was | What is there now |
+| --- | --- | --- | --- |
+| L-1 · PROT-0002 | Low | The documents present the script's pre-broadcast read-back as post-deployment verification, so a reader skips the independent on-chain check | The three named statements are corrected: README.md:212-217, docs/PROTOCOL_SPEC.md:607-614 and scripts/Deploy.s.sol:152-156 now say the check runs before the transaction is sent, against the script's own inputs, and does not read the mined chain. A required post-mining step exists (Verify, scripts/Deploy.s.sol:185-189; README.md:227-238; docs/PROTOCOL_SPEC.md:616-627), and the reported loss path is also cut in code: the controller is only nominated and must call acceptController from its own address (src/ClaimPool.sol:386-392, src/DepositPool.sol:499-505, src/SoulBoundToken.sol:235-241), so a mistyped address never holds the roles. (scripts/Deploy.s.sol:152-156 (corrected statement); scripts/Deploy.s.sol:185-189 (Verify)) Reviewer's notes: Guard: test/SoulBoundDeployer.t.sol:198-226 runs Verify, expects NotAsAsked before acceptance, a pass after, and a refusal for a different controller and a stray identity token; it fails if Verify or the accept step is removed. No test can hold the document wording itself.
+
+Left over, none of it affecting the status:
+- Verify is independent only if the person running it takes the expected values from a separate record. The script cannot enforce that; scripts/Deploy.s.sol:180-183 and README.md:227-229 say so.
+- A mistyped CONTROLLER that is a live address controlled by someone else can still accept. The accept step proves the address can act, not that it is the intended one. Verify with independently sourced values is the only control for that case.
+- Verify trusts the three addresses it is given. It checks the links between them and their values (scripts/Deploy.s.sol:122-137) but not their code, so it does not distinguish the genuine contracts from ones that answer the same getters. Comparing the runtime code hash or the OneShotDeploy getters would settle that.
+- The token check is one-directional: it confirms each asked token is listed and skips a zero entry (scripts/Deploy.s.sol:135-137). It does not detect extra listed tokens, so 'carry exactly those values' (README.md:236-237, docs/PROTOCOL_SPEC.md:623-624) overstates it for the token list.
+- Verify does not read approvedTargets, paused state or the treasury against the pools.
+- TESTING.md:116 still describes the role handoff as going 'to the deploying account'; under 1.1.0 the caller is nominated and must accept. TESTING.md gives the test count as 77 at :10 and 78 at :112. |
+| L-2 · PROT-0003 | Low | A batch of ERC-20 payouts reverts in full when the token refuses one recipient, and the documents say no pre-check is needed for tokens | batchProcessRedemptions now pays through _send (src/ClaimPool.sol:232), which wraps the token transfer in try/catch and returns false on a token revert or a false return (src/ClaimPool.sol:316-318); the loop then restores the hash and the balance and continues (src/ClaimPool.sol:233-236), so a refused recipient is skipped and the rest are paid. The documents named in the report now state that a token can refuse a recipient and that the batch skips it (docs/PROTOCOL_SPEC.md:785, README.md:246-248). Reviewer's notes: Guard: testABatchSkipsARecipientTheTokenRefusesAndPaysTheRest (test/ClaimPool.t.sol:283) runs a three-item batch with a blocked middle recipient, once with a reverting token and once with a false return (test/Harness.sol:73-77); with the fix reverted the call at test/ClaimPool.t.sol:303 reverts and the test fails. Left over, none of it part of this finding: (1) the pre-check total still counts an item that is later refused (src/ClaimPool.sol:213-218), so a batch reverts InsufficientBalance when the balance covers the payable items but not the refused one as well; the code comment at :209-211 states this as intended. (2) try/catch does not catch a failure to decode the return data, so a token that returns nothing from transfer still reverts the whole batch at src/ClaimPool.sol:316; that is every payout in such a token, not one recipient, and is a whitelisting matter. (3) A token or ETH recipient that consumes the gas it is forwarded can still exhaust the batch; docs/PROTOCOL_SPEC.md:785 and :791-794 state this limit for recipients. Whether the off-chain batch builder checks issuer blocklists before queueing remains unestablished: it is not in the repository. |
+
+## Accepted, deferred and rejected
+
+Set aside by the owner's decision recorded in the ledger. Not determined by a scan.
+
+| Finding | Was | Decision | Reason |
+| --- | --- | --- | --- |
+| M-1 · PROT-0001 Gas fund recipients are not checked against the pools, so a gas fund payment to a pool is stranded | Medium | Accepted | Owner's ruling: Informational, not Medium. True of the code and inside the stated trust model, so no contract change. (1) Reach: the path needs two privileged keys to make the same mistake. The controller must list a pool as a gas fund recipient (setApprovedTarget) and the gas manager must then send to it (useGasFund). No member, recipient or outside input reaches it. Both are high-trust keys by design: docs/PROTOCOL_SPEC.md section 7, Role and Trust Model, and section 10, Trust. (2) The control already exists and is the recipient list itself: section 5, Gas Fund, 'the list is the control on where the gas fund can go'. A contract cannot enumerate the addresses a trusted key should not choose; a pool's address is one wrong address among all the others the controller could list. (3) Bound: the gas fund only, the deployment's own operating money. Member deposits and the redemption balance are unreachable from this path (test/ClaimPool.t.sol, the gas fund is the ceiling however much the pool holds; test/Invariants.t.sol). (4) It differs from the two guarded paths. A redemption recipient is named by a code holder, outside the trust boundary, so the contract refuses a pool there. The treasury is set by one key in one step and sits on every member's code generation. The gas fund exit has a two-key control already. (5) The rubric scored permanent loss by impact and did not discount for a loss reachable only by two trusted keys erring together. Stated as a known limit in section 10, Tokens and funds. |

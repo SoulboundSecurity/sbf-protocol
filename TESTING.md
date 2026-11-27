@@ -203,3 +203,5 @@ Cases in the internal lists that no longer describe the source:
 - Fee distribution "0.25% gas": the gas fee is set at deployment, and so is
   the name members sign under.
 - Batch cases: a batch also skips a payout that is refused.
+- Role handoff "to the deploying account": the caller of `deploySystem` is
+  nominated controller and takes each role by accepting it.
